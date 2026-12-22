@@ -284,18 +284,21 @@ class GiftcardReward extends \ExternalModules\AbstractExternalModule
     /******************************************************************************************************************/
     /* CRON METHODS                                                                                                   */
     /******************************************************************************************************************/
+    /**
+     * Native REDCap crons run in-process via giftCardDisplaySummaryCron() and giftCardLogicCheck().
+     * Direct HTTP access to src/ProcessCron.php and src/DailySummary.php is session-only (super user POST + CSRF) or CLI.
+     */
     public function isAuthorizedCronRequest(): bool
     {
         if (PHP_SAPI === 'cli') {
             return true;
         }
-        if (!defined('NOAUTH') && $this->isSuperUser()) {
-            return true;
-        }
-        $savedSecret = $this->getSystemSetting('cron-shared-secret');
-        $sentSecret = $_SERVER['HTTP_X_GIFTCARD_CRON_SECRET'] ?? '';
-        if (is_string($savedSecret) && $savedSecret !== '' && is_string($sentSecret) && $sentSecret !== '' && hash_equals($savedSecret, $sentSecret)) {
-            return true;
+        if (!defined('NOAUTH') && $this->isSuperUser() && (($_SERVER['REQUEST_METHOD'] ?? '') === 'POST')) {
+            $expected = (string)$this->getCSRFToken();
+            $provided = $_POST['redcap_csrf_token'] ?? ($_SERVER['HTTP_X_CSRF_TOKEN'] ?? '');
+            if ($expected !== '' && is_string($provided) && $provided !== '' && hash_equals($expected, $provided)) {
+                return true;
+            }
         }
         return false;
     }
@@ -336,6 +339,10 @@ class GiftcardReward extends \ExternalModules\AbstractExternalModule
         foreach ($configs as $configNum => $config) {
             if (empty($config['optout-daily-summary'])) {
                 $stats = $this->retrieveSummaryData($config, $gcr_pid, $gcr_event_id);
+                if (empty($stats)) {
+                    $this->emError("Skipping Daily Summary for project $pid, configuration " . ($configNum + 1) . " due to invalid or missing summary data.");
+                    continue;
+                }
                 $titleEsc = htmlspecialchars((string)$config['reward-title'], ENT_QUOTES, 'UTF-8');
                 $body .= "<br>";
                 $body .= "<h4>" . $this->tt("display_title", $pid, $titleEsc) . "</h4>";
@@ -553,8 +560,8 @@ class GiftcardReward extends \ExternalModules\AbstractExternalModule
         $filter = "[amount] = '" . $rewardAmount . "'";
 
         $data = \REDCap::getData($gcr_pid, 'array', null, null, $gcr_event_id, null, null, null, null, $filter);
+        $brand_type = array();
         if (!empty($data)) {
-            $brand_type = array();
             foreach ($data as $record_id => $event_info) {
                 foreach ($event_info as $event_id => $record) {
 

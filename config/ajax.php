@@ -68,7 +68,7 @@ if (!empty($_POST['action']) && is_string($_POST['action'])) {
             }
             if (!$isSuperUser) {
                 $qRights = $module->query(
-                    "SELECT 1 FROM redcap_user_rights WHERE project_id = ? AND username = ? LIMIT 1",
+                    "SELECT 1 FROM redcap_user_rights WHERE project_id = ? AND username = ? AND (expiration IS NULL OR expiration >= CURDATE()) LIMIT 1",
                     array((int)$gcrPid, USERID)
                 );
                 if (!$qRights || $qRights->num_rows === 0) {

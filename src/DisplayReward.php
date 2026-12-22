@@ -25,10 +25,154 @@ function gcrSafeCssColor($value, $default) {
 
 function gcrSafeUrl($value) {
     $value = trim((string)$value);
-    if ($value !== '' && preg_match('#^(https?://|/)[^\s"\'()<>\\\\;]+$#i', $value)) {
+    if ($value !== '' && preg_match('#^(https?://|/(?!/))[^\s"\'()<>\\\\;]+$#i', $value)) {
         return $value;
     }
     return '';
+}
+
+function gcrCssStringUrl($value) {
+    $url = gcrSafeUrl($value);
+    if ($url === '') {
+        return 'none';
+    }
+    $escaped = str_replace(
+        array('\\', "'", "\n", "\r", "\f", '<', '>'),
+        array('\\\\', "\\'", '', '', '', '\\3c ', '\\3e '),
+        $url
+    );
+    return "url('" . $escaped . "')";
+}
+
+function gcrReplacePipedValuesEscaped($template, $recordId, $eventId) {
+    return preg_replace_callback(
+        '/\[[a-zA-Z0-9_]+(?::[a-zA-Z0-9_:-]+)?(?:\([0-9]+\))?\](?:\[[a-zA-Z0-9_]+(?::[a-zA-Z0-9_:-]+)?(?:\([0-9]+\))?\])?/',
+        function ($matches) use ($recordId, $eventId) {
+            $val = Piping::replaceVariablesInLabel($matches[0], $recordId, $eventId, array(), false, null, false);
+            return gcrEsc($val);
+        },
+        (string)$template
+    );
+}
+
+function gcrSanitizeRichText($html) {
+    $html = (string)$html;
+    if (trim($html) === '') {
+        return '';
+    }
+    $allowedTags = array(
+        'p', 'br', 'b', 'strong', 'i', 'em', 'u', 'ul', 'ol', 'li',
+        'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'div', 'span', 'a',
+        'table', 'thead', 'tbody', 'tr', 'th', 'td', 'hr'
+    );
+    $dropContentTags = array('script', 'style', 'iframe', 'object', 'embed', 'svg', 'math', 'form', 'textarea', 'title');
+    $allowedAnchorAttrs = array('href', 'title', 'target', 'rel');
+
+    $doc = new \DOMDocument('1.0', 'UTF-8');
+    $prevUseErrors = libxml_use_internal_errors(true);
+    $doc->loadHTML('<?xml encoding="UTF-8"><div id="gcr-root">' . $html . '</div>', LIBXML_HTML_NOIMPLIED | LIBXML_HTML_NODEFDTD);
+    libxml_clear_errors();
+    libxml_use_internal_errors($prevUseErrors);
+
+    $xpath = new \DOMXPath($doc);
+    $nodes = $xpath->query('//*[@id="gcr-root"]');
+    $root = ($nodes && $nodes->length > 0) ? $nodes->item(0) : null;
+    if (!$root) {
+        return gcrEsc($html);
+    }
+
+    $sanitizeNode = function (\DOMNode $node) use (&$sanitizeNode, $doc, $allowedTags, $dropContentTags, $allowedAnchorAttrs) {
+        if ($node->nodeType === XML_ELEMENT_NODE) {
+            $tag = strtolower($node->nodeName);
+            if ($tag !== 'div' || $node->attributes->getNamedItem('id') === null || $node->attributes->getNamedItem('id')->nodeValue !== 'gcr-root') {
+                if (in_array($tag, $dropContentTags, true)) {
+                    $node->parentNode->removeChild($node);
+                    return;
+                }
+                if (!in_array($tag, $allowedTags, true)) {
+                    // Unwrap disallowed tag: keep sanitized children.
+                    while ($node->firstChild) {
+                        $child = $node->firstChild;
+                        $node->parentNode->insertBefore($child, $node);
+                        $sanitizeNode($child);
+                    }
+                    $node->parentNode->removeChild($node);
+                    return;
+                }
+                // Strip disallowed attributes.
+                $attrsToRemove = array();
+                foreach ($node->attributes as $attr) {
+                    $attrName = strtolower($attr->nodeName);
+                    if ($tag !== 'a' || !in_array($attrName, $allowedAnchorAttrs, true)) {
+                        $attrsToRemove[] = $attr->nodeName;
+                    }
+                }
+                foreach ($attrsToRemove as $attrName) {
+                    $node->removeAttribute($attrName);
+                }
+                if ($tag === 'a') {
+                    if ($node->hasAttribute('href')) {
+                        $href = trim($node->getAttribute('href'));
+                        if (!preg_match('#^(https?://|/(?!/)|mailto:)[^\s"\'()<>\\\\;]+$#i', $href)) {
+                            $node->removeAttribute('href');
+                        }
+                    }
+                    if ($node->hasAttribute('target')) {
+                        if ($node->getAttribute('target') === '_blank') {
+                            $node->setAttribute('rel', 'noopener noreferrer');
+                        } else {
+                            $node->removeAttribute('target');
+                        }
+                    }
+                }
+            }
+        } elseif ($node->nodeType === XML_COMMENT_NODE) {
+            $node->parentNode->removeChild($node);
+            return;
+        }
+
+        // Recurse over a static snapshot of children because nodes may be removed/unwrapped.
+        $children = array();
+        foreach ($node->childNodes as $child) {
+            $children[] = $child;
+        }
+        foreach ($children as $child) {
+            $sanitizeNode($child);
+        }
+    };
+
+    $sanitizeNode($root);
+    $output = '';
+    foreach ($root->childNodes as $child) {
+        $output .= $doc->saveHTML($child);
+    }
+    return $output;
+}
+
+function gcrResolveEmailEventId($proj, $emailField, $fkEventId) {
+    if (empty($emailField) || empty($proj) || empty($proj->metadata[$emailField]['form_name'])) {
+        return null;
+    }
+    $emailForm = $proj->metadata[$emailField]['form_name'];
+    $eventsToCheck = array();
+    if (!empty($proj->numArms) && $proj->numArms > 1 && !empty($proj->events)) {
+        foreach ($proj->events as $arm => $info) {
+            $eventsInArm = array_keys($info['events'] ?? array());
+            if (in_array($fkEventId, $eventsInArm)) {
+                $eventsToCheck = $eventsInArm;
+                break;
+            }
+        }
+    } elseif (!empty($proj->eventsForms)) {
+        $eventsToCheck = array_keys($proj->eventsForms);
+    }
+    foreach ($eventsToCheck as $eventId) {
+        $formList = $proj->eventsForms[$eventId] ?? array();
+        if (in_array($emailForm, $formList, true)) {
+            return $eventId;
+        }
+    }
+    return null;
 }
 
 function gcrGetActionToken($pid, $gcToken, $action) {
@@ -128,6 +272,10 @@ if ($action === "sendEmail") {
     if (!$isPost || empty($pid) || empty($gcToken) || !gcrVerifyActionToken($pid, $gcToken, 'claim', $csrfToken)) {
         http_response_code(403);
         $claimError = 'Invalid or expired claim request. Please reload the page and try again.';
+        if (!empty($pid) && !empty($gcToken)) {
+            // Load record without mutating status so retry Claim form renders a valid CSRF token.
+            findGiftCardData($pid, $gcToken);
+        }
     } else {
         $status = displayGCAndUpdateProjects($pid, $gcToken);
         if (!$status) {
@@ -219,8 +367,8 @@ function getGiftCardHeader() {
             $rewardHeader = gcrEsc("Thank you for participating!");
         } else {
             $header = $gcConfig['reward-email-header'];
-            $piped = Piping::replaceVariablesInLabel($header, $projRecordId, $projEventId, array(), false, null, false);
-            $rewardHeader = gcrEsc($piped);
+            $piped = gcrReplacePipedValuesEscaped($header, $projRecordId, $projEventId);
+            $rewardHeader = gcrSanitizeRichText($piped);
         }
     } else {
         $rewardHeader = null;
@@ -463,21 +611,14 @@ function getProjectEmail($pid, $record_id) {
 
     global $module, $gcConfig, $Proj;
 
-    $fieldWithEmail = $gcConfig['reward-email'];
+    $fieldWithEmail = $gcConfig['reward-email'] ?? null;
+    $fkEventId = $gcConfig['reward-fk-event-id'] ?? null;
+    $proj = (!empty($Proj) && isset($Proj->project_id) && (int)$Proj->project_id === (int)$pid) ? $Proj : new Project($pid);
+    $email_eventID = gcrResolveEmailEventId($proj, $fieldWithEmail, $fkEventId);
 
-    $metadata = $Proj->metadata;
-    $email_form = $metadata[$gcConfig['reward-email']]['form_name'] ?? null;
-    $email_eventID = null;
-    if (!empty($email_form)) {
-        foreach ($Proj->eventsForms as $eventId => $eventForms) {
-            if (in_array($email_form, $eventForms)) {
-                $email_eventID = $eventId;
-            }
-        }
-    }
     if (empty($email_eventID)) {
-        $module->emError("Cannot find the event ID where the Email address resides: " . $gcConfig['reward-email']);
-        \REDCap::logEvent("Cannot find the event ID where the Email address resides: " . $gcConfig['reward-email']);
+        $module->emError("Cannot find the event ID where the Email address resides: " . $fieldWithEmail);
+        \REDCap::logEvent("Cannot find the event ID where the Email address resides: " . $fieldWithEmail);
         return null;
     } else {
         $emailData = REDCap::getData($pid, 'array', array($record_id), array($fieldWithEmail), array($email_eventID));
@@ -543,7 +684,7 @@ function sendRewardEmail($pid, $gcToken) {
 
 $claimCsrfToken = ($setupComplete && !empty($pid) && !empty($gcToken)) ? gcrGetActionToken($pid, $gcToken, 'claim') : '';
 $sendEmailCsrfToken = ($setupComplete && !empty($pid) && !empty($gcToken)) ? gcrGetActionToken($pid, $gcToken, 'sendEmail') : '';
-$cssBg = $backgroundImage !== '' ? "url('" . gcrEsc($backgroundImage) . "')" : 'none';
+$cssBg = gcrCssStringUrl($backgroundImage);
 ?>
 
 <!DOCTYPE html>

@@ -87,13 +87,6 @@
       "name": "<b>Enable Debug Logging</b><br>If you have the Stanford emLogger external module installed and configured, you can enable additional debug-level logging through this checkbox</b>",
       "required": false,
       "type": "checkbox"
-    },
-    {
-      "key": "cron-shared-secret",
-      "name": "<b>Cron Shared Secret</b> (optional) Secret header (X-Giftcard-Cron-Secret) accepted by ProcessCron/DailySummary endpoints if called externally.",
-      "required": false,
-      "type": "password",
-      "super-users-only": true
     }
   ],
 

@@ -657,8 +657,14 @@ class RewardInstance
             // Create a unique hash for this reward (record/reward)
             $hash = $this->createRewardHash();
 
-            // Create the URL for this reward. Add on the project and hash
-            $reward_url = $this->module->getUrl("src/DisplayReward.php", true, true) . "&reward_token=" . $hash;
+            // Create the URL for this reward, explicitly setting the study project pid (safe when running from cron without $_GET['pid']).
+            $base_url = $this->module->getUrl("src/DisplayReward.php", true, true);
+            if (preg_match('/([?&])pid=\d+/', $base_url)) {
+                $base_url = preg_replace('/([?&])pid=\d+/', '${1}pid=' . (int)$this->project_id, $base_url);
+            } else {
+                $base_url .= (strpos($base_url, '?') === false ? '?' : '&') . 'pid=' . (int)$this->project_id;
+            }
+            $reward_url = $base_url . "&reward_token=" . $hash;
 
             // Set up the verification email to send to the recipient
             $bodyDescription = $this->module->tt("your_link") . '<br>' .

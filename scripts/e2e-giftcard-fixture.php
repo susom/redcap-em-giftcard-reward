@@ -46,8 +46,7 @@ $FLAVOR = (string) ($argv[3] ?? 'url');
 /**
  * Which point in the lifecycle 'verify' is being asked about. 'reserved' is straight after the
  * coordinator's save; 'claimed' is after the participant opened the claim page and asked for the
- * codes, which legitimately advances status to 3 and rewrites reward_email_addr to whatever address
- * they typed there.
+ * codes, which legitimately advances status to 3. The codes go to the address on the project record.
  */
 $STAGE = (string) ($argv[4] ?? 'reserved');
 
@@ -224,22 +223,12 @@ if ($MODE === 'verify') {
             '"' . substr((string) ($lib['url'] ?? ''), 0, 60) . '"'
         );
     }
-    if ($STAGE === 'claimed') {
-        // DisplayReward.php rewrites the field with whatever address the participant typed on the
-        // claim page, which may not be the one on the project record. Only that it was recorded at
-        // all is in scope here -- the exact value is the spec's assertion, not this one's.
-        $check(
-            'V7  library reward_email_addr was recorded by the claim page',
-            ($lib['reward_email_addr'] ?? '') !== '',
-            'got "' . ($lib['reward_email_addr'] ?? '') . '"'
-        );
-    } else {
-        $check(
-            'V7  library reward_email_addr holds the address it went to',
-            ($lib['reward_email_addr'] ?? '') === $email && $email !== '',
-            'expected "' . $email . '", got "' . ($lib['reward_email_addr'] ?? '') . '"'
-        );
-    }
+    // The claim page sends the codes to the address on the project record only, and records it here.
+    $check(
+        'V7  library reward_email_addr holds the address it went to',
+        ($lib['reward_email_addr'] ?? '') === $email && $email !== '',
+        'expected "' . $email . '", got "' . ($lib['reward_email_addr'] ?? '') . '"'
+    );
 
     echo "\n  $pass passed, $fail failed\n\n";
     exit($fail > 0 ? 1 : 0);

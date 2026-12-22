@@ -2,9 +2,8 @@
 //
 // When the library's egift_number is a bare redemption code rather than a URL, the module mints its
 // own claim link, mails that, and the participant lands on DisplayReward.php -- where the reward is
-// shown, the card is marked Claimed, and the participant can ask for the codes by email. That last
-// step is the ONLY place reward_email_addr used to be written, so it is the path a fix to that field
-// must not regress.
+// shown after they press "Claim reward", the card is marked Claimed, and they can have the codes sent to
+// the address on their record. That last step also writes reward_email_addr in the library.
 //
 //   docker exec <web> php .../scripts/e2e-giftcard-fixture.php 265 setup plain
 //   GCR_EMAIL=<from setup> node e2e/claim-page.js
@@ -109,8 +108,16 @@ async function newPage(browser, mobile) {
   const { ctx: mctx, p: mp } = await newPage(browser, true);
   await mp.goto(claimUrl, { waitUntil: 'domcontentloaded' });
   await mp.waitForTimeout(1500);
+  // Opening the link must not claim: mail scanners open links too.
+  const claim = mp.locator('form button[type="submit"]');
+  check('C5a opening the link shows the claim button and not the code', (await claim.count()) === 1 && !(await mp.locator('body').innerText()).includes(CODE));
+  const cb = (await claim.count()) ? await claim.boundingBox() : null;
+  check('C5b the claim button is a real tap target', !!cb && cb.height >= 44, cb ? `${Math.round(cb.width)}×${Math.round(cb.height)}px` : 'missing');
+  await mp.screenshot({ path: `${SHOTS}/09-claim-page-before-claim.png`, fullPage: true });
+  await Promise.all([mp.waitForNavigation({ waitUntil: 'domcontentloaded' }), claim.click()]);
+  await mp.waitForTimeout(1000);
   const mtext = await mp.locator('body').innerText();
-  check('C5  the claim page renders the reward without a login', mtext.includes(CODE), `code ${CODE}`);
+  check('C5  claiming shows the reward without a login', mtext.includes(CODE), `code ${CODE}`);
   check('C6  it did not fall through to the "problem locating your reward" state', !/problem locating/i.test(mtext));
 
   // Mobile pickiness: a page a participant opens from their phone must not scroll sideways, and the
@@ -131,8 +138,7 @@ async function newPage(browser, mobile) {
   check('C8b the prefilled address is the record\'s, not HTML-entity-encoded', prefilled === EMAIL,
     `got "${prefilled}"`);
 
-  const typed = EMAIL.replace('@', '+claimed@');
-  await mp.locator('#emailAddress').fill(typed);
+  check('C8c the address cannot be changed', !(await mp.locator('#emailAddress').isEditable()));
   await btn.click();
   await mp.waitForTimeout(3500);
   const sentShown = await mp.locator('#sent').isVisible().catch(() => false);
@@ -140,9 +146,9 @@ async function newPage(browser, mobile) {
   await mp.screenshot({ path: `${SHOTS}/11-claim-page-after-send.png`, fullPage: true });
 
   const after2 = await mail();
-  const reward = after2.find(x => x.to === typed);
-  check('C10 the reward email reached the address the participant typed', !!reward, typed);
-  if (reward) check('C11 it contains the redemption code', reward.body.includes(CODE));
+  const reward = after2.find(x => x.to === EMAIL && x.body.includes(CODE));
+  check('C10 the email with the redemption code reached the address on the record', !!reward, EMAIL);
+  check('C11 the code went to nobody else', !after2.some(x => x.to !== EMAIL && x.body.includes(CODE)));
 
   if (mp._errs.length) console.log('  page errors:', mp._errs.slice(0, 5));
   await mctx.close();
@@ -151,7 +157,7 @@ async function newPage(browser, mobile) {
   const { ctx: dctx, p: dp } = await newPage(browser, false);
   await dp.goto(claimUrl, { waitUntil: 'domcontentloaded' });
   await dp.waitForTimeout(1200);
-  check('C12 the claim page still renders on desktop', (await dp.locator('body').innerText()).includes(CODE));
+  check('C12 the claimed reward shows on desktop without claiming again', (await dp.locator('body').innerText()).includes(CODE));
   await dp.screenshot({ path: `${SHOTS}/12-claim-page-desktop.png`, fullPage: true });
   await dctx.close();
 

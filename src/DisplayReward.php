@@ -44,12 +44,34 @@ function gcrCssStringUrl($value) {
     return "url('" . $escaped . "')";
 }
 
+/**
+ * Keep the text formatting that REDCap's rich text editor writes (colors, sizes, alignment), and nothing that loads or positions content.
+ */
+function gcrSafeStyle($style) {
+    $allowed = array(
+        'color', 'background-color', 'font-size', 'font-weight', 'font-style', 'font-family', 'text-align', 'text-decoration',
+        'line-height', 'width', 'height', 'max-width', 'margin', 'margin-left', 'margin-right', 'margin-top', 'margin-bottom',
+        'padding', 'padding-left', 'border', 'border-collapse', 'border-width', 'border-style', 'border-color', 'vertical-align'
+    );
+    $safe = array();
+    foreach (explode(';', (string)$style) as $rule) {
+        $parts = array_map('trim', explode(':', $rule, 2));
+        if (count($parts) === 2 && in_array(strtolower($parts[0]), $allowed, true)
+            && preg_match('/^(?:[a-z0-9#%.,\s\'"!-]|rgba?\([0-9.,%\s]+\)|hsla?\([0-9.,%\s]+\))+$/iD', $parts[1])) {
+            $safe[] = strtolower($parts[0]) . ': ' . $parts[1];
+        }
+    }
+    return implode('; ', $safe);
+}
+
 function gcrReplacePipedValuesEscaped($template, $recordId, $eventId) {
     return preg_replace_callback(
-        '/\[[a-zA-Z0-9_]+(?::[a-zA-Z0-9_:-]+)?(?:\([0-9]+\))?\](?:\[[a-zA-Z0-9_]+(?::[a-zA-Z0-9_:-]+)?(?:\([0-9]+\))?\])?/',
+        // fields ([name], [name:value], [box(1)]) and Smart Variables ([record-name], [survey-link:form]), alone or in pairs
+        '/(?:\[[a-zA-Z0-9_-]+(?:\([a-zA-Z0-9_-]+\))?(?::[^\[\]]+)?\])+/',
         function ($matches) use ($recordId, $eventId) {
-            $val = Piping::replaceVariablesInLabel($matches[0], $recordId, $eventId, array(), false, null, false);
-            return gcrEsc($val);
+            $val = Piping::replaceVariablesInLabel($matches[0], $recordId, $eventId, array(), false, null, false, false);
+            // A link variable gives a complete <a> tag; the text goes through gcrSanitizeRichText() afterwards.
+            return preg_match('/\[[a-z-]+-link(?::|\])/', $matches[0]) ? $val : gcrEsc($val);
         },
         (string)$template
     );
@@ -63,10 +85,15 @@ function gcrSanitizeRichText($html) {
     $allowedTags = array(
         'p', 'br', 'b', 'strong', 'i', 'em', 'u', 'ul', 'ol', 'li',
         'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'div', 'span', 'a',
-        'table', 'thead', 'tbody', 'tr', 'th', 'td', 'hr'
+        'table', 'thead', 'tbody', 'tr', 'th', 'td', 'hr', 'img'
     );
     $dropContentTags = array('script', 'style', 'iframe', 'object', 'embed', 'svg', 'math', 'form', 'textarea', 'title');
-    $allowedAnchorAttrs = array('href', 'title', 'target', 'rel');
+    $allowedAttrs = array(
+        'a' => array('href', 'title', 'target', 'rel'),
+        'img' => array('src', 'alt', 'width', 'height'),
+        'td' => array('colspan', 'rowspan'),
+        'th' => array('colspan', 'rowspan'),
+    );
 
     $doc = new \DOMDocument('1.0', 'UTF-8');
     $prevUseErrors = libxml_use_internal_errors(true);
@@ -81,10 +108,10 @@ function gcrSanitizeRichText($html) {
         return gcrEsc($html);
     }
 
-    $sanitizeNode = function (\DOMNode $node) use (&$sanitizeNode, $doc, $allowedTags, $dropContentTags, $allowedAnchorAttrs) {
+    $sanitizeNode = function (\DOMNode $node) use (&$sanitizeNode, $root, $allowedTags, $dropContentTags, $allowedAttrs) {
         if ($node->nodeType === XML_ELEMENT_NODE) {
             $tag = strtolower($node->nodeName);
-            if ($tag !== 'div' || $node->attributes->getNamedItem('id') === null || $node->attributes->getNamedItem('id')->nodeValue !== 'gcr-root') {
+            if (!$node->isSameNode($root)) {
                 if (in_array($tag, $dropContentTags, true)) {
                     $node->parentNode->removeChild($node);
                     return;
@@ -103,12 +130,20 @@ function gcrSanitizeRichText($html) {
                 $attrsToRemove = array();
                 foreach ($node->attributes as $attr) {
                     $attrName = strtolower($attr->nodeName);
-                    if ($tag !== 'a' || !in_array($attrName, $allowedAnchorAttrs, true)) {
+                    if ($attrName !== 'style' && !in_array($attrName, $allowedAttrs[$tag] ?? array(), true)) {
                         $attrsToRemove[] = $attr->nodeName;
                     }
                 }
                 foreach ($attrsToRemove as $attrName) {
                     $node->removeAttribute($attrName);
+                }
+                if ($node->hasAttribute('style')) {
+                    $style = gcrSafeStyle($node->getAttribute('style'));
+                    $style === '' ? $node->removeAttribute('style') : $node->setAttribute('style', $style);
+                }
+                if ($tag === 'img' && gcrSafeUrl($node->getAttribute('src')) === '') {
+                    $node->parentNode->removeChild($node);
+                    return;
                 }
                 if ($tag === 'a') {
                     if ($node->hasAttribute('href')) {
@@ -193,7 +228,7 @@ function gcrVerifyActionToken($pid, $gcToken, $action, $provided) {
 $requestMethod = $_SERVER['REQUEST_METHOD'] ?? 'GET';
 $isPost = ($requestMethod === 'POST');
 $rawToken = $isPost ? ($_POST['reward_token'] ?? $_GET['reward_token'] ?? null) : ($_GET['reward_token'] ?? null);
-$gcToken = (is_string($rawToken) && preg_match('/^[a-zA-Z0-9]+$/', $rawToken)) ? $rawToken : null;
+$gcToken = (is_string($rawToken) && preg_match('/^[a-zA-Z0-9]{1,64}$/D', $rawToken)) ? $rawToken : null;
 $rawPid = $isPost ? ($_POST['pid'] ?? $_GET['pid'] ?? null) : ($_GET['pid'] ?? null);
 $pid = (is_string($rawPid) || is_int($rawPid)) && ctype_digit((string)$rawPid) && (int)$rawPid > 0 ? (int)$rawPid : null;
 $action = ($isPost && isset($_POST['action']) && is_string($_POST['action'])) ? $_POST['action'] : null;
@@ -340,7 +375,7 @@ function getGiftCardSubject($escapeHtml = true) {
             $subject = $escapeHtml ? "<h4>" . gcrEsc($rawSubject) . "</h4>" : $rawSubject;
         } else {
             $emailSubject = $gcConfig['reward-email-subject'];
-            $piped = Piping::replaceVariablesInLabel($emailSubject, $projRecordId, $projEventId, array(), false, null, false);
+            $piped = Piping::replaceVariablesInLabel($emailSubject, $projRecordId, $projEventId, array(), false, null, false, false);
             $subject = $escapeHtml ? gcrEsc($piped) : (string)$piped;
         }
     } else {
@@ -486,7 +521,7 @@ function findGiftCardData($pid, $gcToken) {
 
     $setupComplete = true;
 
-    if (empty($pid) || !is_string($gcToken) || !preg_match('/^[a-zA-Z0-9]+$/', $gcToken)) {
+    if (empty($pid) || empty($module->getProjectSetting('gcr-pid', $pid)) || !is_string($gcToken) || !preg_match('/^[a-zA-Z0-9]{1,64}$/D', $gcToken)) {
         $module->emError("ERROR: Empty or invalid gift card token or project ID.");
         \REDCap::logEvent("ERROR: Empty or invalid gift card token or project ID.");
         $setupComplete = false;
@@ -531,7 +566,7 @@ function findGiftCardLibraryRecord($pid, $gcrPid, $gcToken) {
 
     global $module, $gclRecordId, $gclEventId;
 
-    if (!is_string($gcToken) || !preg_match('/^[a-zA-Z0-9]+$/', $gcToken) || !ctype_digit((string)$pid) || (int)$pid <= 0) {
+    if (!is_string($gcToken) || !preg_match('/^[a-zA-Z0-9]{1,64}$/D', $gcToken) || !ctype_digit((string)$pid) || (int)$pid <= 0) {
         $module->emError("Rejected invalid reward token or pid format.");
         return array();
     }
@@ -539,17 +574,21 @@ function findGiftCardLibraryRecord($pid, $gcrPid, $gcToken) {
     $filter = "[reward_hash]='" . $gcToken . "' and [reward_pid]='" . (int)$pid . "'";
     $gclData = REDCap::getData($gcrPid, 'array', null, null, $gclEventId, null, null, null, null, $filter);
 
-    if (empty($gclData)) {
-        $module->emError("Could not find matching gift card record in project $gcrPid");
-        \REDCap::logEvent("Could not find matching gift card record in project $gcrPid");
-    } else {
-        $gclRecordId = array_keys($gclData)[0];
-        if (empty($gclEventId)) {
-            $gclEventId = array_keys($gclData[$gclRecordId])[0];
+    // The filter only narrows the search. Use a card only when its own token and project are exactly the requested ones.
+    foreach ($gclData ?: array() as $recordId => $events) {
+        $eventId = empty($gclEventId) ? array_keys($events)[0] : $gclEventId;
+        $card = $events[$eventId] ?? array();
+        if (hash_equals((string)($card['reward_hash'] ?? ''), $gcToken) && (int)($card['reward_pid'] ?? 0) === (int)$pid) {
+            $gclRecordId = $recordId;
+            $gclEventId = $eventId;
+            return array($recordId => $events);
         }
     }
 
-    return $gclData;
+    $module->emError("Could not find matching gift card record in project $gcrPid");
+    \REDCap::logEvent("Could not find matching gift card record in project $gcrPid");
+
+    return array();
 }
 
 
@@ -677,9 +716,35 @@ function sendRewardEmail($pid, $gcToken) {
 
     $module->log('gcr_send_email', array('token_hash' => hash('sha256', $gcToken)));
     $status = REDCap::email($storedEmail, $fromEmail, $subject, $body, $ccRewardEmailAddr);
+    if ($status) {
+        saveRewardEmailAddress($storedEmail);
+    }
     $module->emDebug("Rewards email send attempt for pid $pid completed with status: " . ($status ? 'true' : 'false'));
 
     return $status;
+}
+
+/**
+ * Keep the address the codes went to in the library, when it has the optional field reward_email_addr.
+ */
+function saveRewardEmailAddress($emailAddress) {
+    global $module, $gclPid, $gclEventId, $gclRecordId;
+
+    try {
+        $library = new Project($gclPid, true);
+        if (empty($library->metadata['reward_email_addr'])) {
+            return;
+        }
+        $eventId = empty($gclEventId) ? array_keys($library->eventInfo)[0] : $gclEventId;
+        $data = array($gclRecordId => array($eventId => array('reward_email_addr' => $emailAddress)));
+        $result = REDCap::saveData($gclPid, 'array', $data);
+        if (empty($result['ids']) || !empty($result['errors'])) {
+            throw new Exception(json_encode($result['errors'] ?? array()));
+        }
+    } catch (\Throwable $ex) {
+        $module->emError("Could not save reward_email_addr for record $gclRecordId in project $gclPid: " . $ex->getMessage());
+        \REDCap::logEvent("Could not save the email address the reward was sent to", "Gift Card Library project $gclPid, record $gclRecordId");
+    }
 }
 
 $claimCsrfToken = ($setupComplete && !empty($pid) && !empty($gcToken)) ? gcrGetActionToken($pid, $gcToken, 'claim') : '';
@@ -750,8 +815,9 @@ $cssBg = gcrCssStringUrl($backgroundImage);
                             <input type="hidden" name="pid" value="<?php echo gcrEsc($pid); ?>">
                             <input type="hidden" name="reward_token" value="<?php echo setToken(); ?>">
                             <input type="hidden" name="csrf_token" value="<?php echo gcrEsc($claimCsrfToken); ?>">
-                            <p>Click the button below to claim and view your reward.</p>
-                            <button type="submit" class="btn btn-primary" style="padding: 10px 18px; min-height: 44px;">Claim Reward</button>
+                            <input type="hidden" name="redcap_csrf_token" value="<?php echo gcrEsc($module->getCSRFToken()); ?>">
+                            <p><?php echo gcrEsc($module->tt("claim_prompt")); ?></p>
+                            <button type="submit" class="btn btn-primary" style="padding: 10px 18px; min-height: 44px;"><?php echo gcrEsc($module->tt("claim_button")); ?></button>
                         </form>
                         <?php
                             }
@@ -765,8 +831,8 @@ $cssBg = gcrCssStringUrl($backgroundImage);
                             <input id="token" type="hidden" value="<?php echo setToken(); ?>">
                             <input id="sendEmailCsrf" type="hidden" value="<?php echo gcrEsc($sendEmailCsrfToken); ?>">
 
-                            <div><?php echo gcrEsc($module->tt("send_codes_in_email", "Send")); ?></div>
-                            <label for="emailAddress"><b><?php echo gcrEsc($module->tt("email_addr")); ?></b></label>
+                            <div><?php echo $module->tt("send_codes_in_email", "Send"); ?></div>
+                            <label for="emailAddress"><b><?php echo $module->tt("email_addr"); ?></b></label>
                             <input id="emailAddress" type="email" autocomplete="email" readonly
                                    style="width: 100%; max-width: 250px; margin: 10px 0; box-sizing: border-box;"
                                    value="<?php echo gcrEsc(getEmailAddress()); ?>">
@@ -823,7 +889,8 @@ $cssBg = gcrCssStringUrl($backgroundImage);
                 "action"        : "sendEmail",
                 "pid"           : pid,
                 "reward_token"  : token,
-                "csrf_token"    : csrfToken
+                "csrf_token"    : csrfToken,
+                "redcap_csrf_token" : <?php echo json_encode($module->getCSRFToken()); ?>
             },
             success:function(status) {
                 if (status === '1') {

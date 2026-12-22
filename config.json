@@ -63,6 +63,7 @@
   "no-auth-pages": [
     "src/DisplayReward"
   ],
+  "enable-no-auth-logging": true,
 
   "crons": [
     {

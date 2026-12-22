@@ -287,6 +287,10 @@ class GiftcardReward extends \ExternalModules\AbstractExternalModule
     /**
      * Native REDCap crons run in-process via giftCardDisplaySummaryCron() and giftCardLogicCheck().
      * Direct HTTP access to src/ProcessCron.php and src/DailySummary.php is session-only (super user POST + CSRF) or CLI.
+     * On framework v12, ExternalModules::checkCSRFToken() validates redcap_external_module_csrf_token on authenticated POSTs;
+     * for defense-in-depth under REDCap 17.6+ (where System::checkCsrfToken() unsets $_POST['redcap_csrf_token'] and pushes
+     * a new token onto $_SESSION['redcap_csrf_token']), check gcr_csrf_token / X-CSRF-Token against $_SESSION['gcr_csrf_token']
+     * or any token in $_SESSION['redcap_csrf_token'].
      */
     public function isAuthorizedCronRequest(): bool
     {
@@ -294,10 +298,20 @@ class GiftcardReward extends \ExternalModules\AbstractExternalModule
             return true;
         }
         if (!defined('NOAUTH') && $this->isSuperUser() && (($_SERVER['REQUEST_METHOD'] ?? '') === 'POST')) {
-            $expected = (string)$this->getCSRFToken();
-            $provided = $_POST['redcap_csrf_token'] ?? ($_SERVER['HTTP_X_CSRF_TOKEN'] ?? '');
-            if ($expected !== '' && is_string($provided) && $provided !== '' && hash_equals($expected, $provided)) {
-                return true;
+            $provided = $_POST['gcr_csrf_token'] ?? ($_SERVER['HTTP_X_CSRF_TOKEN'] ?? '');
+            $sessionToken = $_SESSION['gcr_csrf_token'] ?? '';
+            $redcapTokens = $_SESSION['redcap_csrf_token'] ?? null;
+            if (is_string($provided) && $provided !== '') {
+                if (is_string($sessionToken) && $sessionToken !== '' && hash_equals($sessionToken, $provided)) {
+                    return true;
+                }
+                if (is_array($redcapTokens)) {
+                    foreach ($redcapTokens as $rcToken) {
+                        if (is_string($rcToken) && $rcToken !== '' && hash_equals($rcToken, $provided)) {
+                            return true;
+                        }
+                    }
+                }
             }
         }
         return false;

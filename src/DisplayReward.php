@@ -7,21 +7,64 @@ use REDCap;
 use Project;
 use Exception;
 
-$gcToken = isset($_GET['reward_token']) && !empty($_GET['reward_token']) ? htmlspecialchars($_GET['reward_token']) : null;
-$pid = isset($_GET['pid']) && !empty($_GET['pid']) ? filter_var($_GET['pid'], FILTER_SANITIZE_NUMBER_INT) : null;
-$action = isset($_GET['action']) && !empty($_GET['action']) ? htmlspecialchars($_GET['action']) : null;
-$emailAddr = isset($_GET['e_addr']) && !empty($_GET['e_addr']) ? filter_var($_GET['e_addr'], FILTER_SANITIZE_EMAIL) : null;
+if (session_status() !== PHP_SESSION_ACTIVE) {
+    @session_start();
+}
+
+function gcrEsc($value) {
+    return htmlspecialchars((string)$value, ENT_QUOTES, 'UTF-8');
+}
+
+function gcrSafeCssColor($value, $default) {
+    $value = trim((string)$value);
+    if ($value !== '' && (preg_match('/^#[0-9a-fA-F]{3,8}$/', $value) || preg_match('/^[a-zA-Z]{1,32}$/', $value))) {
+        return $value;
+    }
+    return $default;
+}
+
+function gcrSafeUrl($value) {
+    $value = trim((string)$value);
+    if ($value !== '' && preg_match('#^(https?://|/)[^\s"\'()<>\\\\;]+$#i', $value)) {
+        return $value;
+    }
+    return '';
+}
+
+function gcrGetActionToken($pid, $gcToken, $action) {
+    if (empty($_SESSION['gcr_action_csrf']) || !is_string($_SESSION['gcr_action_csrf'])) {
+        $_SESSION['gcr_action_csrf'] = bin2hex(random_bytes(32));
+    }
+    return hash_hmac('sha256', ((int)$pid) . '|' . ((string)$gcToken) . '|' . ((string)$action), $_SESSION['gcr_action_csrf']);
+}
+
+function gcrVerifyActionToken($pid, $gcToken, $action, $provided) {
+    if (empty($_SESSION['gcr_action_csrf']) || !is_string($_SESSION['gcr_action_csrf']) || !is_string($provided) || $provided === '') {
+        return false;
+    }
+    $expected = hash_hmac('sha256', ((int)$pid) . '|' . ((string)$gcToken) . '|' . ((string)$action), $_SESSION['gcr_action_csrf']);
+    return hash_equals($expected, $provided);
+}
+
+$requestMethod = $_SERVER['REQUEST_METHOD'] ?? 'GET';
+$isPost = ($requestMethod === 'POST');
+$rawToken = $isPost ? ($_POST['reward_token'] ?? $_GET['reward_token'] ?? null) : ($_GET['reward_token'] ?? null);
+$gcToken = (is_string($rawToken) && preg_match('/^[a-zA-Z0-9]+$/', $rawToken)) ? $rawToken : null;
+$rawPid = $isPost ? ($_POST['pid'] ?? $_GET['pid'] ?? null) : ($_GET['pid'] ?? null);
+$pid = (is_string($rawPid) || is_int($rawPid)) && ctype_digit((string)$rawPid) && (int)$rawPid > 0 ? (int)$rawPid : null;
+$action = ($isPost && isset($_POST['action']) && is_string($_POST['action'])) ? $_POST['action'] : null;
+$csrfToken = ($isPost && isset($_POST['csrf_token']) && is_string($_POST['csrf_token'])) ? $_POST['csrf_token'] : '';
 $claimed = "Claimed";
 
-$module->emDebug("Token: " . $gcToken . ", pid: " . $pid . ", action: " . $action . ", email addr: " . $emailAddr);
+$module->emDebug("DisplayReward request pid: " . ($pid ?? 'null') . ", method: " . $requestMethod . ", action: " . ($action ?? 'view'));
 
 /*
  * This page is called from a link sent to the gift card recipients in email. The status in the gift card library
- * designated this reward as reserved until the recipient comes here. The gift card library project record status
- * is then changed from Reserved to Claimed and a timestamp is saved.
+ * designated this reward as reserved until the recipient explicitly clicks "Claim Reward" (POST + CSRF token).
+ * The gift card library project record status is then changed from Reserved to Claimed and a timestamp is saved.
  *
- * The information needed to redeem a gift card is displayed to the recipient and an email is sent with the same
- * information.
+ * The information needed to redeem a gift card is displayed to the recipient and can be re-emailed (POST + CSRF +
+ * throttled) strictly to the email address stored on the project record.
  */
 
 $gcConfig = array();
@@ -38,32 +81,77 @@ $logo = '';
 $headerFooterColor = '';
 $backgroundImage = '';
 $tableButton = '';
+$isClaimed = false;
+$claimError = '';
 
-/**
- * If there is an action tag included in the post with sendEmail, send an email with the reward to the
- * email address that is entered.
- */
+function loadDisplayStyling($pid) {
+    global $module, $gcConfig, $dont_send_email, $logo, $headerFooterColor, $tableButton, $backgroundImage;
+
+    $DEFAULTHEADERCOLOR = '#FFFFFF';
+    $DEFAULTTABLECOLOR = '#DAD7CB';
+
+    $dont_send_email = !empty($gcConfig['dont-send-email']) ? 1 : 0;
+    $hf_color = $module->getProjectSetting('gcr-display-header-footer-color', $pid);
+    $tbl_color = $module->getProjectSetting('gcr-display-table-color', $pid);
+    $headerFooterColor = gcrSafeCssColor($hf_color, $DEFAULTHEADERCOLOR);
+    $tableButton = gcrSafeCssColor($tbl_color, $DEFAULTTABLECOLOR);
+    $logo = gcrSafeUrl($module->getProjectSetting('gcr-display-logo', $pid));
+    $backgroundImage = gcrSafeUrl($module->getProjectSetting('gcr-display-background-image', $pid));
+}
 
 if ($action === "sendEmail") {
 
-    $status = sendRewardEmail($pid, $gcToken, $emailAddr);
-    if (!$status) {
-        $module->emError("Error encountered when trying to send email with reward information for request pid $pid, token $gcToken ");
-        \REDCap::logEvent("Error encountered when trying to send email with reward information for request pid $pid, token $gcToken ");
+    if (!$isPost || empty($pid) || empty($gcToken) || !gcrVerifyActionToken($pid, $gcToken, 'sendEmail', $csrfToken)) {
+        http_response_code(403);
+        print '0';
+        return;
     }
 
-    // Send back the status so we know if an email was sent or not
-    print $status;
+    $tokenHash = hash('sha256', $gcToken);
+    if ($module->throttle("message = ? AND token_hash = ?", array('gcr_send_email', $tokenHash), 300, 3)) {
+        http_response_code(429);
+        print 'throttled';
+        return;
+    }
+
+    $status = sendRewardEmail($pid, $gcToken);
+    if (!$status) {
+        $module->emError("Error encountered when trying to send reward email for request pid $pid.");
+        \REDCap::logEvent("Error encountered when trying to send reward email for request pid $pid.");
+    }
+
+    print $status ? '1' : '0';
     return;
+
+} elseif ($action === "claim") {
+
+    if (!$isPost || empty($pid) || empty($gcToken) || !gcrVerifyActionToken($pid, $gcToken, 'claim', $csrfToken)) {
+        http_response_code(403);
+        $claimError = 'Invalid or expired claim request. Please reload the page and try again.';
+    } else {
+        $status = displayGCAndUpdateProjects($pid, $gcToken);
+        if (!$status) {
+            $module->emError("Error encountered when processing reward claim for request pid $pid.");
+            \REDCap::logEvent("Error encountered when processing reward claim for request pid $pid.");
+            $claimError = 'Problem claiming your reward. Please contact your Project Administrators.';
+        } else {
+            $isClaimed = true;
+        }
+    }
+    loadDisplayStyling($pid);
 
 } else {
 
-    // Process the token to find the gift card record so we can send the recipient their reward
-    $status = displayGCAndUpdateProjects($pid, $gcToken);
-    if (!$status) {
-        $module->emError("Error encountered when processing reward token for request pid $pid, token $gcToken ");
-        \REDCap::logEvent("Error encountered when processing reward token for request pid $pid, token $gcToken ");
+    // GET view: look up record without mutating status (protects against email link scanners and CSRF).
+    if (!empty($pid) && !empty($gcToken)) {
+        findGiftCardData($pid, $gcToken);
+        if ($setupComplete === true && isset($gclRecord[$gclRecordId][$gclEventId]['status']) && (int)$gclRecord[$gclRecordId][$gclEventId]['status'] === 3) {
+            $isClaimed = true;
+        }
+    } else {
+        $module->emError("Invalid or missing reward parameters for pid " . ($pid ?? 'null') . ".");
     }
+    loadDisplayStyling($pid);
 }
 
 
@@ -75,12 +163,10 @@ function giftCardDisplay() {
 
     $rewardInfo = null;
 
-    // make sure we've run through the setup otherwise our message won't be set
     if ($setupComplete === false) {
         findGiftCardData($pid, $gcToken);
     }
 
-    // If we can't complete the setup, we can't find the reward.
     if ($setupComplete === true) {
         $rewardInfo = getGiftCardSummary();
     } else {
@@ -93,24 +179,25 @@ function giftCardDisplay() {
 /**
  * @return string - subject value set in project setup with all piping converted to record values
  */
-
-function getGiftCardSubject() {
+function getGiftCardSubject($escapeHtml = true) {
     global $subject, $setupComplete, $pid, $gcToken, $gcConfig, $projRecordId, $projEventId;
 
-    // Make sure we run through the setup, otherwise our gift card config won't be set
     if ($setupComplete === false) {
         findGiftCardData($pid, $gcToken);
     }
 
     if ($setupComplete === true) {
         if (empty($gcConfig) || empty($gcConfig['reward-email-subject'])) {
-            $subject = "<h4>Here is your reward</h4>";
+            $rawSubject = "Here is your reward";
+            $subject = $escapeHtml ? "<h4>" . gcrEsc($rawSubject) . "</h4>" : $rawSubject;
         } else {
             $emailSubject = $gcConfig['reward-email-subject'];
-            $subject = Piping::replaceVariablesInLabel($emailSubject, $projRecordId, $projEventId, array(), false, null, false);
+            $piped = Piping::replaceVariablesInLabel($emailSubject, $projRecordId, $projEventId, array(), false, null, false);
+            $subject = $escapeHtml ? gcrEsc($piped) : (string)$piped;
         }
     } else {
-        $subject = "<h4>Problem locating your reward. Please contact your Project Administrators</h4>";
+        $rawSubject = "Problem locating your reward. Please contact your Project Administrators";
+        $subject = $escapeHtml ? "<h4>" . gcrEsc($rawSubject) . "</h4>" : $rawSubject;
     }
 
     return $subject;
@@ -120,21 +207,20 @@ function getGiftCardSubject() {
 /**
  * @return string - header value set in project setup with all piping converted to record values
  */
-
 function getGiftCardHeader() {
     global $rewardHeader, $setupComplete, $pid, $gcToken, $gcConfig, $projRecordId, $projEventId;
 
-    // Make sure we run through the setup, otherwise our config won't be set
     if ($setupComplete === false) {
         findGiftCardData($pid, $gcToken);
     }
 
     if ($setupComplete === true) {
         if (empty($gcConfig) || empty($gcConfig['reward-email-header'])) {
-            $rewardHeader = "Thank you for participating!";
+            $rewardHeader = gcrEsc("Thank you for participating!");
         } else {
             $header = $gcConfig['reward-email-header'];
-            $rewardHeader = Piping::replaceVariablesInLabel($header, $projRecordId, $projEventId, array(), false, null, false);
+            $piped = Piping::replaceVariablesInLabel($header, $projRecordId, $projEventId, array(), false, null, false);
+            $rewardHeader = gcrEsc($piped);
         }
     } else {
         $rewardHeader = null;
@@ -148,12 +234,10 @@ function getGiftCardHeader() {
 function getEmailAddress() {
     global $setupComplete, $pid, $gcToken, $rewardEmailAddr;
 
-    // Make sure we run through the setup, otherwise our config won't be set
     if ($setupComplete === false) {
         findGiftCardData($pid, $gcToken);
     }
 
-    // Retrieve the email address of the person receiving the reward to initialize the email field on the display
     if ($setupComplete === false) {
         return null;
     } else {
@@ -174,43 +258,33 @@ function getGiftCardSummary() {
         return "Empty token - cannot process reward";
     }
 
-    // We now have the record information that belongs to the token so we know who to send the reward to
     $record = $gclRecord[$gclRecordId][$gclEventId];
 
-    $rewardName = $record['reward_name'];
-    $reward = $record["egift_number"];
-    $code = $record['challenge_code'];
-    $brand = $record['brand'];
-    $amount = $record['amount'];
-    $module->emDebug("This is the GC amount: " . $amount);
+    $rewardName = gcrEsc($record['reward_name'] ?? '');
+    $reward = gcrEsc($record["egift_number"] ?? '');
+    $code = gcrEsc($record['challenge_code'] ?? '');
+    $brand = gcrEsc($record['brand'] ?? '');
+    $amount = gcrEsc($record['amount'] ?? '');
+    $module->emDebug("Preparing gift card summary for amount: " . $amount);
 
-    // Create the message that will be shown to recipients
     $message = $module->tt("gift_card", $amount, $brand, $rewardName) . "<br><br>";
     $message .= $module->tt("redeem_code", $reward) . "<br>";
-    if (!empty($code)) {
+    if ($code !== '') {
         $message .= $module->tt("challenge_code", $code) . "<br>";
     }
-    $module->emDebug($message);
     return $message;
 }
 
 /**
- * This function will email the participant their email reward and also display it on the webpage. Also the
- * gift card library and gift card project will both be updated to indicate the participant has viewed their
- * reward.
+ * Updates the gift card library and gift card project to mark the reward as claimed.
  *
  * @param $pid
  * @param $gcToken
  * @return bool - true if successful, otherwise false
  */
-
-
 function displayGCAndUpdateProjects($pid, $gcToken) {
     global $module, $setupComplete, $gcConfig, $gclEventId, $gclPid, $gclRecordId,
-           $projRecordId, $claimed, $email_eventID, $dont_send_email, $logo, $headerFooterColor, $tableButton, $backgroundImage;
-
-    $DEFAULTHEADERCOLOR = '#FFFFFF';
-    $DEFAULTTABLECOLOR = '#DAD7CB';
+           $projRecordId, $claimed;
 
     $status = true;
     if ($setupComplete === false) {
@@ -233,16 +307,7 @@ function displayGCAndUpdateProjects($pid, $gcToken) {
         $module->emDebug("Successfully updated gift card library pid $gclPid record $gclRecordId with status $claimed");
     }
 
-    // Retrieve the value of the config parameter on whether or not we allow sending email with the reward codes
-    $dont_send_email = $gcConfig['dont-send-email'];
-
-    // Retrieve styling information
-    $hf_color = $module->getProjectSetting('gcr-display-header-footer-color');
-    $tbl_color = $module->getProjectSetting('gcr-display-table-color');
-    $headerFooterColor = empty($hf_color) ? $DEFAULTHEADERCOLOR : $hf_color;
-    $tableButton = empty($tbl_color) ? $DEFAULTTABLECOLOR : $tbl_color;
-    $logo = $module->getProjectSetting('gcr-display-logo');
-    $backgroundImage = $module->getProjectSetting('gcr-display-background-image');
+    loadDisplayStyling($pid);
 
     // Update the project record to tell them they have viewed their reward
     $projEventId = $gcConfig['reward-fk-event-id'];
@@ -262,51 +327,43 @@ function displayGCAndUpdateProjects($pid, $gcToken) {
 
 
 /**
- * This function sets up processing of the reward token.  The token is found in the gift card library.  Once the title for the
- * reward is found, the gift card configuration is found. Once the configuration is found, the gift card project record is found.
- * All data needed for the reward to be sent will be initialized.
+ * Sets up processing of the reward token.
  *
  * @param $pid
  * @param $gcToken
  */
-
 function findGiftCardData($pid, $gcToken) {
 
     global $module, $gcConfig, $gclRecord, $setupComplete, $gclPid, $gclEventId, $gclRecordId, $projRecordId, $ccEmailAddr, $rewardEmailAddr;
 
     $setupComplete = true;
 
-    // If no token was given, we can't find a reward
-    if (empty($gcToken)) {
-        $module->emError("ERROR: Empty gift card token $gcToken");
-        \REDCap::logEvent("ERROR: Empty gift card token $gcToken");
+    if (empty($pid) || !is_string($gcToken) || !preg_match('/^[a-zA-Z0-9]+$/', $gcToken)) {
+        $module->emError("ERROR: Empty or invalid gift card token or project ID.");
+        \REDCap::logEvent("ERROR: Empty or invalid gift card token or project ID.");
         $setupComplete = false;
     } else {
 
-        // First find the gift card library pid from the gift card config
         $gclPid = $module->getProjectSetting('gcr-pid', $pid);
         $gclEventId = $module->getProjectSetting('gcr-event-id', $pid);
         $ccEmailAddr = $module->getProjectSetting('cc-email', $pid);
 
         $gclRecord = findGiftCardLibraryRecord($pid, $gclPid, $gcToken);
         if (empty($gclRecord)) {
-            $module->emError("Gift card token $gcToken was not found in GC Library project $gclPid");
-            \REDCap::logEvent("Gift card token $gcToken was not found in GC Library project $gclPid");
+            $module->emError("Gift card token was not found in GC Library project $gclPid");
+            \REDCap::logEvent("Gift card token was not found in GC Library project $gclPid");
             $setupComplete = false;
         } else {
 
-            // Retrieve configuration for this reward name so we can get the email parameters
             $rewardName = $gclRecord[$gclRecordId][$gclEventId]['reward_name'];
             $projRecordId = $gclRecord[$gclRecordId][$gclEventId]['reward_record'];
-            $module->emDebug("This is the reward name: " .$rewardName . ", and project record id: " .$projRecordId);
-            $gcConfig = getGiftCardConfig($rewardName);
-            $module->emDebug("This is the config which holds this token: " . json_encode($gcConfig));
+            $module->emDebug("Found reward record for reward name: " . $rewardName . ", project record id: " . $projRecordId);
+            $gcConfig = getGiftCardConfig($rewardName, $pid);
             if (empty($gcConfig)) {
-                $module->emError("Cannot find Gift Card Configuration titled " . json_encode($gclRecord['reward_name']));
-                \REDCap::logEvent("Cannot find Gift Card Configuration titled " . json_encode($gclRecord['reward_name']));
+                $module->emError("Cannot find Gift Card Configuration titled " . json_encode($rewardName));
+                \REDCap::logEvent("Cannot find Gift Card Configuration titled " . json_encode($rewardName));
                 $setupComplete = false;
             } else {
-                // Now that we have the configuration, we can find the GC Project record to get the email address
                 $rewardEmailAddr = getProjectEmail($pid, $projRecordId);
             }
         }
@@ -315,25 +372,28 @@ function findGiftCardData($pid, $gcToken) {
 
 
 /**
- * This function will use the token to find the gift card record associated with the reward.
+ * Uses the validated token to find the gift card record associated with the reward.
  *
  * @param $pid
  * @param $gcrPid
  * @param $gcToken
  * @return array - gift card library record
  */
-
 function findGiftCardLibraryRecord($pid, $gcrPid, $gcToken) {
 
     global $module, $gclRecordId, $gclEventId;
 
-    // Find the gift card library record with the token (hash)
-    $filter = "[reward_hash]='" . $gcToken . "' and [reward_pid]='" . $pid . "'";
+    if (!is_string($gcToken) || !preg_match('/^[a-zA-Z0-9]+$/', $gcToken) || !ctype_digit((string)$pid) || (int)$pid <= 0) {
+        $module->emError("Rejected invalid reward token or pid format.");
+        return array();
+    }
+
+    $filter = "[reward_hash]='" . $gcToken . "' and [reward_pid]='" . (int)$pid . "'";
     $gclData = REDCap::getData($gcrPid, 'array', null, null, $gclEventId, null, null, null, null, $filter);
 
     if (empty($gclData)) {
-        $module->emError("Could not find record with token $gcToken in project $gcrPid");
-        \REDCap::logEvent("Could not find record with token $gcToken in project $gcrPid");
+        $module->emError("Could not find matching gift card record in project $gcrPid");
+        \REDCap::logEvent("Could not find matching gift card record in project $gcrPid");
     } else {
         $gclRecordId = array_keys($gclData)[0];
         if (empty($gclEventId)) {
@@ -347,7 +407,7 @@ function findGiftCardLibraryRecord($pid, $gcrPid, $gcToken) {
 
 /**
  * @param $template
- * @return array|string|string[]
+ * @return string
  */
 function getOverrideGiftCard($template) {
     global $gclRecord, $gclRecordId, $gclEventId;
@@ -356,31 +416,29 @@ function getOverrideGiftCard($template) {
     $s = [
         '{{HEADER}}' => getGiftCardHeader(),
         '{{SUBJECT}}' => getGiftCardSubject(),
-        '{{REWARD_NAME}}' => $record['reward_name'],
-        '{{REWARD_CODE}}' => $record['egift_number'],
-        '{{CHALLENGE_CODE}}' => $record['challenge_code'],
-        '{{BRAND}}' => $record['brand'],
-        '{{AMOUNT}}' => $record['amount']
+        '{{REWARD_NAME}}' => gcrEsc($record['reward_name'] ?? ''),
+        '{{REWARD_CODE}}' => gcrEsc($record['egift_number'] ?? ''),
+        '{{CHALLENGE_CODE}}' => gcrEsc($record['challenge_code'] ?? ''),
+        '{{BRAND}}' => gcrEsc($record['brand'] ?? ''),
+        '{{AMOUNT}}' => gcrEsc($record['amount'] ?? '')
     ];
-    $override_body = str_replace(array_keys($s), array_values($s),$template);
-    return $override_body;
+    return str_replace(array_keys($s), array_values($s), (string)$template);
 }
 
 
 /**
- * This function will use the gift card reward name to find the configuration associated with this reward.
+ * Uses the gift card reward name to find the configuration associated with this reward.
  *
  * @param $rewardName
- * @return array - gift card configuration
+ * @param $pid
+ * @return array|null - gift card configuration
  */
-
-function getGiftCardConfig($rewardName) {
+function getGiftCardConfig($rewardName, $pid = null) {
 
     global $module;
 
-    // Retrieve the gift card configuration so we get the email parameters
-    $instances = $module->getSubSettings('rewards');
-    $rewardConfig = null;
+    $instances = $module->getSubSettings('rewards', $pid);
+    $gcInstance = null;
     foreach ($instances as $instanceNum => $instanceInfo) {
         $title = $instanceInfo["reward-title"];
         if ($rewardName == $title) {
@@ -394,28 +452,27 @@ function getGiftCardConfig($rewardName) {
 
 
 /**
- * This function will retrieve the gift card project record based on the record number
+ * Retrieves the gift card project record email based on the record number
  * saved in the gift card library project.
  *
  * @param $pid
  * @param $record_id
- * @return array - gift card project record
+ * @return string|null
  */
-
 function getProjectEmail($pid, $record_id) {
 
     global $module, $gcConfig, $Proj;
 
     $fieldWithEmail = $gcConfig['reward-email'];
 
-    // This is silly but you can't tell from REDCap data which event has real email address information.
-    // We need to look at the data dictionary for the event that holds the email address.
     $metadata = $Proj->metadata;
-    $email_form = $metadata[$gcConfig['reward-email']]['form_name'];
+    $email_form = $metadata[$gcConfig['reward-email']]['form_name'] ?? null;
     $email_eventID = null;
-    foreach($Proj->eventsForms as $eventId => $eventForms) {
-        if (in_array($email_form, $eventForms)) {
-            $email_eventID = $eventId;
+    if (!empty($email_form)) {
+        foreach ($Proj->eventsForms as $eventId => $eventForms) {
+            if (in_array($email_form, $eventForms)) {
+                $email_eventID = $eventId;
+            }
         }
     }
     if (empty($email_eventID)) {
@@ -424,203 +481,171 @@ function getProjectEmail($pid, $record_id) {
         return null;
     } else {
         $emailData = REDCap::getData($pid, 'array', array($record_id), array($fieldWithEmail), array($email_eventID));
-        $rewardEmailAddr = $emailData[$record_id][$email_eventID][$fieldWithEmail];
+        $rewardEmailAddr = $emailData[$record_id][$email_eventID][$fieldWithEmail] ?? null;
         return $rewardEmailAddr;
     }
 }
 
 
 /**
- * @return mixed|null
+ * @return string
  */
 function setToken() {
     global $gcToken;
 
-    return $gcToken;
+    return gcrEsc($gcToken);
 }
 
 /**
- * This function will send the email with the reward information.
+ * Resends the reward email strictly to the email address stored on the project record.
+ * Never accepts or saves an arbitrary user-supplied email address.
  *
- * @return bool - true - email was successfully sent, otherwise false
+ * @return bool
  */
+function sendRewardEmail($pid, $gcToken) {
 
-function sendRewardEmail($pid, $gcToken, $emailAddress) {
+    global $module, $setupComplete, $gcConfig, $ccEmailAddr, $rewardEmailAddr;
 
-    global $module, $setupComplete, $gcConfig, $projRecordId, $ccEmailAddr, $gclPid, $gclEventId, $gclRecordId;
-
-    $status = true;
-
-    // Make sure we run through the setup, otherwise our config won't be set
     if ($setupComplete === false) {
         findGiftCardData($pid, $gcToken);
     }
 
     if ($setupComplete === false) {
-        $module->emError("Cannot send email to " . $emailAddress . ", because token " . $gcToken . " cannot be found.");
-        \REDCap::logEvent("Cannot send email to " . $emailAddress . ", because token " . $gcToken . " cannot be found.");
+        $module->emError("Cannot send reward email for pid $pid because token lookup failed.");
+        \REDCap::logEvent("Cannot send reward email for pid $pid because token lookup failed.");
         return false;
-    } else {
-
-        // Find the fields that holds the email setup
-        $fromEmail = $gcConfig["reward-email-from"];
-        $ccRewardEmail = $gcConfig["cc-reward-email"];
-
-        // Check if we should CC the cc email address and if so, set the email address
-        $ccRewardEmailAddr = null;
-        if ($ccRewardEmail == 'true') {
-            $ccRewardEmailAddr = $ccEmailAddr;
-        }
-
-        // The subject and header fields might have some piped data. Convert those piped values to record values
-        $subject = getGiftCardSubject();
-        $body = getGiftCardHeader() . "<br>" . giftCardDisplay();
-
-
-        // Add option to override the reward email body
-        if ($gcConfig['reward-display-override']) {
-            $override_template = $gcConfig['reward-display-override-template'];
-            $body = getGiftCardHeader() . "<br>" . getOverrideGiftCard($override_template);
-        }
-
-        // Send the email to the address specified on the webpage.
-        $status = REDCap::email($emailAddress, $fromEmail, $subject, $body, $ccRewardEmailAddr);
-        $module->emDebug("Rewards email: To $emailAddress, From: $fromEmail, Subject: $subject, Body: $body, CC: $ccRewardEmailAddr, status: $status");
-
-        // If the email was successfully sent, see if the library project has an email field so we can save the email address where we sent the reward.
-        //  If so, save the email address in the library project, otherwise log the email.
-        $gcProjDD = null;
-        try {
-            $gcProjDD = new Project($gclPid, true);
-        } catch (Exception $ex) {
-            $module->emError("Cannot access Project variables for Gift Card Library project pid=" . $gclPid . ", Error: " . $ex->getMessage());
-            \REDCap::logEvent("Cannot access Project variables for Gift Card Library project pid=" . $gclPid ," Error: " . $ex->getMessage());
-            return $status;
-        }
-
-        if (empty($gcProjDD) || empty($gcProjDD->metadata)) {
-            $module->emError("No project data dictionary for pid=" . $gclPid);
-            \REDCap::logEvent("No project data dictionary for pid=" . $gclPid);
-        } else {
-
-            // If the field reward_email_addr exists, save the email address where we sent the reward email message
-            // This is a new field option so older projects may not have this field defined
-            if (!empty($gcProjDD->metadata['reward_email_addr'])) {
-
-                // Do NOT re-read 'gcr-event-id' here. That setting is blank for a classic library
-                // (the config says "leave blank for classical"), so re-reading it threw away the
-                // event id findGiftCardLibraryRecord() had already resolved from the record itself
-                // and wrote into $data[$record][''] instead. Harmless on a classic project, where
-                // saveData ignores the event key -- and a silent no-save on a longitudinal one.
-                $saveEventId = empty($gclEventId) ? array_keys($gcProjDD->eventInfo)[0] : $gclEventId;
-
-                $data[$gclRecordId][$saveEventId]['reward_email_addr'] = $emailAddress;
-                $save_status = REDCap::saveData($gclPid, 'array', $data);
-                if (empty($save_status['ids']) || !empty($save_status['errors'])) {
-                    $module->emError("Could not save reward_email_addr for record $gclRecordId in project $gclPid",
-                        json_encode($save_status['errors'] ?? []));
-                    \REDCap::logEvent("Could not save the email address the reward was sent to",
-                        "Gift Card Library project $gclPid, record $gclRecordId");
-                }
-            } else {
-                $module->emDebug("Project $gclPid does not have field 'reward_email_addr' so we could not save the email address $emailAddress");
-            }
-        }
     }
+
+    $storedEmail = filter_var($rewardEmailAddr, FILTER_VALIDATE_EMAIL);
+    if (!$storedEmail) {
+        $module->emError("Cannot send reward email for pid $pid because no valid stored email address exists on record.");
+        return false;
+    }
+
+    $fromEmail = $gcConfig["reward-email-from"];
+    $ccRewardEmail = $gcConfig["cc-reward-email"];
+    $ccRewardEmailAddr = ($ccRewardEmail == 'true') ? $ccEmailAddr : null;
+
+    $subject = getGiftCardSubject(false);
+    $body = getGiftCardHeader() . "<br>" . giftCardDisplay();
+
+    if (!empty($gcConfig['reward-display-override'])) {
+        $override_template = $gcConfig['reward-display-override-template'];
+        $body = getGiftCardHeader() . "<br>" . getOverrideGiftCard($override_template);
+    }
+
+    $module->log('gcr_send_email', array('token_hash' => hash('sha256', $gcToken)));
+    $status = REDCap::email($storedEmail, $fromEmail, $subject, $body, $ccRewardEmailAddr);
+    $module->emDebug("Rewards email send attempt for pid $pid completed with status: " . ($status ? 'true' : 'false'));
 
     return $status;
 }
 
-
+$claimCsrfToken = ($setupComplete && !empty($pid) && !empty($gcToken)) ? gcrGetActionToken($pid, $gcToken, 'claim') : '';
+$sendEmailCsrfToken = ($setupComplete && !empty($pid) && !empty($gcToken)) ? gcrGetActionToken($pid, $gcToken, 'sendEmail') : '';
+$cssBg = $backgroundImage !== '' ? "url('" . gcrEsc($backgroundImage) . "')" : 'none';
 ?>
 
 <!DOCTYPE html>
 <html lang="en">
-    <header>
+    <head>
         <title>Gift Card Reward Display</title>
         <meta charset="utf-8">
         <meta name="viewport" content="width=device-width, initial-scale=1, shrink-to-fit=yes">
-        <link rel="stylesheet" href="<?php echo $module->getUrl("./css/DisplayReward.css",true,true); ?>" />
+        <link rel="stylesheet" href="<?php echo gcrEsc($module->getUrl("./css/DisplayReward.css", true, true)); ?>" />
         <link href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.3/dist/css/bootstrap.min.css" rel="stylesheet" integrity="sha384-QWTKZyjpPEjISv5WaRU9OFeRpok6YctnYmDr5pNlyT2bRjXh0JMhjY6hW+ALEwIH" crossorigin="anonymous">
         <link href="https://cdn.jsdelivr.net/npm/select2@4.1.0-rc.0/dist/css/select2.min.css" rel="stylesheet" />
 
         <script src="https://ajax.googleapis.com/ajax/libs/jquery/3.7.1/jquery.min.js"></script>
         <script src="https://cdn.jsdelivr.net/npm/select2@4.1.0-rc.0/dist/js/select2.min.js"></script>
         <style>
-            html {background-color: <?php echo $headerFooterColor; ?>}
-            .logo {background-color: <?php echo $headerFooterColor; ?>}
-            body {background-image: url(<?php echo $backgroundImage; ?>)}
-            .p-2 {background-color: <?php echo $tableButton; ?>}
+            html {background-color: <?php echo gcrEsc($headerFooterColor); ?>}
+            .logo {background-color: <?php echo gcrEsc($headerFooterColor); ?>}
+            body {background-image: <?php echo $cssBg; ?>}
+            .p-2 {background-color: <?php echo gcrEsc($tableButton); ?>}
             .header{background-color: blue}
         </style>
-        <div class="logo">
-            <img id='logo' src="<?php echo $logo; ?>">
-        </div>
-
-    </header>
+    </head>
     <body>
+        <?php if ($logo !== '') : ?>
+        <div class="logo">
+            <img id='logo' src="<?php echo gcrEsc($logo); ?>" alt="Logo">
+        </div>
+        <?php endif; ?>
 
         <div class="container">
 
             <div class="row mt-5">
-                <!-- The side spacers are desktop-only and the card is full width below md.
-                     As plain `col-3 / col-6 / col-3` this page kept the 25%/50%/25% split at every
-                     width, so on a phone the reward squeezed into a ~190px column and wrapped every
-                     three words. This is a page participants open from their inbox, on a phone. -->
                 <div class="d-none d-md-block col-md-3">
                 </div>
 
                 <div class="col-12 col-md-6 pt-5">
 
-
                     <div class="border border-2">
                     <div class="col-12 text-light bg-dark p-3">
                         <?php echo getGiftCardSubject(); ?>
                     </div>
+                    <?php if ($claimError !== '') : ?>
+                    <div class="col-12 p-2 alert alert-danger mb-0">
+                        <?php echo gcrEsc($claimError); ?>
+                    </div>
+                    <?php endif; ?>
                     <div class="col-12 p-2 border">
                         <?php echo getGiftCardHeader(); ?>
                     </div>
                     <div class="col-12 p-2">
                         <?php
                             global $gcConfig;
-                            if ($gcConfig['reward-display-override']) {
-                                echo getOverrideGiftCard($gcConfig['reward-display-override-template']);
-                            } else {
-                                echo giftCardDisplay();
+                            if ($setupComplete && $isClaimed) {
+                                if (!empty($gcConfig['reward-display-override'])) {
+                                    echo getOverrideGiftCard($gcConfig['reward-display-override-template']);
+                                } else {
+                                    echo giftCardDisplay();
+                                }
+                            } elseif ($setupComplete && !$isClaimed) {
+                        ?>
+                        <form method="post" style="margin: 10px 0;">
+                            <input type="hidden" name="action" value="claim">
+                            <input type="hidden" name="pid" value="<?php echo gcrEsc($pid); ?>">
+                            <input type="hidden" name="reward_token" value="<?php echo setToken(); ?>">
+                            <input type="hidden" name="csrf_token" value="<?php echo gcrEsc($claimCsrfToken); ?>">
+                            <p>Click the button below to claim and view your reward.</p>
+                            <button type="submit" class="btn btn-primary" style="padding: 10px 18px; min-height: 44px;">Claim Reward</button>
+                        </form>
+                        <?php
                             }
-                         ?>
+                        ?>
                     </div>
 
-                    <?php if (!$dont_send_email) : ?>
+                    <?php if ($setupComplete && $isClaimed && !$dont_send_email) : ?>
                     <div class="col-12 p-2 border">
-                        <form style="margin-top: 10px; font-size: small;">
-                            <input id="token" style="display:none" value="<?php echo setToken(); ?>">
+                        <form style="margin-top: 10px; font-size: small;" onsubmit="return false;">
+                            <input id="pid" type="hidden" value="<?php echo gcrEsc($pid); ?>">
+                            <input id="token" type="hidden" value="<?php echo setToken(); ?>">
+                            <input id="sendEmailCsrf" type="hidden" value="<?php echo gcrEsc($sendEmailCsrfToken); ?>">
 
-                            <div><?php echo $module->tt("send_codes_in_email", "Send"); ?></div>
-                            <label for="emailAddress"><b><?php echo $module->tt("email_addr"); ?></b></label>
-                            <!-- A fixed 250px input overflowed the card on a phone; cap it instead.
-                                 type=email gets the right on-screen keyboard, and the button needs
-                                 real padding to be a tap target rather than a 26px-tall sliver. -->
-                            <input id="emailAddress" type="email" autocomplete="email"
+                            <div><?php echo gcrEsc($module->tt("send_codes_in_email", "Send")); ?></div>
+                            <label for="emailAddress"><b><?php echo gcrEsc($module->tt("email_addr")); ?></b></label>
+                            <input id="emailAddress" type="email" autocomplete="email" readonly
                                    style="width: 100%; max-width: 250px; margin: 10px 0; box-sizing: border-box;"
-                                   value="<?php echo $module->escape(getEmailAddress()); ?>">
+                                   value="<?php echo gcrEsc(getEmailAddress()); ?>">
                             <input id="button" type="button" style="padding: 10px 18px; min-height: 44px;"
-                                   value="<?php echo $module->tt("email_send_button"); ?>" onclick="sendReward()"><br>
+                                   value="<?php echo gcrEsc($module->tt("email_send_button")); ?>" onclick="sendReward()"><br>
 
-                            <div id="invalidAddr" style="display:none;color:red">
-                                ***   This is not a valid email address  ***
-                            </div>
                             <div id="sent" style="display:none;color:red">
                                 ***   An email has been sent   ***
                             </div>
                             <div id="notsent" style="display:none;color:red">
                                 ***   Email was not sent, please try again.  ***
                             </div>
+                            <div id="throttled" style="display:none;color:red">
+                                ***   Too many requests. Please wait a few minutes and try again.  ***
+                            </div>
                         </form>
                     </div>
                     <?php endif; ?>
                     </div>
-                </div>   <! -- end column  -->
+                </div>   <!-- end column  -->
 
                 <div class="d-none d-md-block col-md-3">
                 </div>
@@ -635,41 +660,29 @@ function sendRewardEmail($pid, $gcToken, $emailAddress) {
 <script>
 
     function sendReward() {
-
-        // Make sure all the hints are hidden
-        document.getElementById("invalidAddr").style.display = "none";
         document.getElementById("sent").style.display = "none";
         document.getElementById("notsent").style.display = "none";
+        document.getElementById("throttled").style.display = "none";
 
-        // Retrieve the email address and token that we've stored for this reward
-        var emailAddr = document.getElementById("emailAddress").value;
+        var pid = document.getElementById("pid").value;
         var token = document.getElementById("token").value;
+        var csrfToken = document.getElementById("sendEmailCsrf").value;
 
-        // Check for a valid email address by making sure it has an "@" and "."
-        var atsign = emailAddr.indexOf("@");
-        var dot = emailAddr.indexOf(".");
-        if (atsign === -1 || dot === -1) {
-            document.getElementById("invalidAddr").style.display = "inline";
-        } else {
-            document.getElementById("invalidAddr").style.display = "none";
-
-            // Send an email to the entered address
-            GiftcardReward.send_email(emailAddr, token);
-        }
+        GiftcardReward.send_email(pid, token, csrfToken);
     }
 
     var GiftcardReward = GiftcardReward || {};
 
-    // Make the API call back to the server to send reward email to the entered address
-    GiftcardReward.send_email = function(emailAddr, token) {
-        $body = $("body");
+    GiftcardReward.send_email = function(pid, token, csrfToken) {
+        var $body = $("body");
         $.ajax({
-            type: "GET",
+            type: "POST",
             datatype: "html",
             data: {
                 "action"        : "sendEmail",
-                "e_addr"        : emailAddr,
-                "reward_token"  : token
+                "pid"           : pid,
+                "reward_token"  : token,
+                "csrf_token"    : csrfToken
             },
             success:function(status) {
                 if (status === '1') {
@@ -678,16 +691,18 @@ function sendRewardEmail($pid, $gcToken, $emailAddress) {
                     document.getElementById("notsent").style.display = "inline";
                 }
             },
-            beforeSend:function (status) {
+            beforeSend:function () {
                 $body.addClass("loading");
-                console.log("Before Send: " + status);
             }
-        }).done(function (status) {
+        }).done(function () {
             $body.removeClass("loading");
-            console.log("Return from GiftcardReward: " + status);
-        }).fail(function (jqXHR, textStatus, errorThrown) {
+        }).fail(function (jqXHR) {
             $body.removeClass("loading");
-            console.log("Failed in GiftcardReward");
+            if (jqXHR && jqXHR.status === 429) {
+                document.getElementById("throttled").style.display = "inline";
+            } else {
+                document.getElementById("notsent").style.display = "inline";
+            }
         });
     };
 

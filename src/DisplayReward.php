@@ -7,8 +7,9 @@ use REDCap;
 use Project;
 use Exception;
 
-$gcToken = isset($_GET['reward_token']) && !empty($_GET['reward_token']) ? htmlspecialchars($_GET['reward_token']) : null;
-$pid = isset($_GET['pid']) && !empty($_GET['pid']) ? filter_var($_GET['pid'], FILTER_SANITIZE_NUMBER_INT) : null;
+// Accept only what this module writes into its own links: a token of letters and digits (createRewardHash) and a project number.
+$gcToken = is_string($_GET['reward_token'] ?? null) && preg_match('/^[A-Za-z0-9]{1,64}$/D', $_GET['reward_token']) ? $_GET['reward_token'] : null;
+$pid = is_string($_GET['pid'] ?? null) && preg_match('/^[1-9][0-9]{0,9}$/D', $_GET['pid']) ? $_GET['pid'] : null;
 $action = isset($_GET['action']) && !empty($_GET['action']) ? htmlspecialchars($_GET['action']) : null;
 $emailAddr = isset($_GET['e_addr']) && !empty($_GET['e_addr']) ? filter_var($_GET['e_addr'], FILTER_SANITIZE_EMAIL) : null;
 $claimed = "Claimed";
@@ -276,10 +277,10 @@ function findGiftCardData($pid, $gcToken) {
 
     $setupComplete = true;
 
-    // If no token was given, we can't find a reward
-    if (empty($gcToken)) {
-        $module->emError("ERROR: Empty gift card token $gcToken");
-        \REDCap::logEvent("ERROR: Empty gift card token $gcToken");
+    // Without a valid token, a project and its gift card library, we can't find a reward
+    if (empty($gcToken) || empty($pid) || empty($module->getProjectSetting('gcr-pid', $pid))) {
+        $module->emError("ERROR: Missing or invalid gift card token or project");
+        \REDCap::logEvent("ERROR: Missing or invalid gift card token or project");
         $setupComplete = false;
     } else {
 
@@ -331,17 +332,21 @@ function findGiftCardLibraryRecord($pid, $gcrPid, $gcToken) {
     $filter = "[reward_hash]='" . $gcToken . "' and [reward_pid]='" . $pid . "'";
     $gclData = REDCap::getData($gcrPid, 'array', null, null, $gclEventId, null, null, null, null, $filter);
 
-    if (empty($gclData)) {
-        $module->emError("Could not find record with token $gcToken in project $gcrPid");
-        \REDCap::logEvent("Could not find record with token $gcToken in project $gcrPid");
-    } else {
-        $gclRecordId = array_keys($gclData)[0];
-        if (empty($gclEventId)) {
-            $gclEventId = array_keys($gclData[$gclRecordId])[0];
+    // The filter only narrows the search. Use a card only when its own token and project are exactly the requested ones.
+    foreach ($gclData ?: array() as $recordId => $events) {
+        $eventId = empty($gclEventId) ? array_keys($events)[0] : $gclEventId;
+        $card = $events[$eventId] ?? array();
+        if (hash_equals((string)($card['reward_hash'] ?? ''), (string)$gcToken) && (int)($card['reward_pid'] ?? 0) === (int)$pid) {
+            $gclRecordId = $recordId;
+            $gclEventId = $eventId;
+            return array($recordId => $events);
         }
     }
 
-    return $gclData;
+    $module->emError("Could not find record with token $gcToken in project $gcrPid");
+    \REDCap::logEvent("Could not find record with token $gcToken in project $gcrPid");
+
+    return array();
 }
 
 

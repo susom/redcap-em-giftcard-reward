@@ -402,21 +402,30 @@ class RewardInstance
         $message = '';
         $valid = false;
 
-        // Check to see if this participant has already been rewarded a gift card. If so, don't
-        // send another one unless the configuration checkbox was selected that it is okay to send.
-        [$valid, $message] = $this->checkForPreviousReward($record_id);
-        if (!$valid) {
-
-            $this->module->emDebug("Already sent to record $record_id");
-            // Even though it is not valid to send a reward, we are successfully done processing
-            return [true, $message];
-        }
-
         try {
 
             // We found that this user is eligible for a gift card, so find the next award that fits our criteria
             $status = $this->getLock($this->lock_name, $record_id);
             $this->module->emDebug("Status of lock: " . $status);
+
+            // The caller saw an empty reward id field before this request held the lock. Look again now: another save
+            // or the scheduled job may have reserved a card for this record in the meantime.
+            if ($this->rewardAlreadyReserved($record_id)) {
+                $this->module->emDebug("Record $record_id already has a card for $this->title");
+                return [true, null];
+            }
+
+            // Check to see if this participant has already been rewarded a gift card. If so, don't
+            // send another one unless the configuration checkbox was selected that it is okay to send.
+            // Also inside the lock, so two records with the same address cannot both pass.
+            [$valid, $message] = $this->checkForPreviousReward($record_id);
+            if (!$valid) {
+
+                $this->module->emDebug("Already sent to record $record_id");
+                // Even though it is not valid to send a reward, we are successfully done processing
+                return [true, $message];
+            }
+
             [$found, $reward_record] = $this->findNextAvailableReward();
             if (!$found) {
 
@@ -445,6 +454,19 @@ class RewardInstance
         }
 
         return [$valid, $message];
+    }
+
+
+    /**
+     * Whether this record already holds a card for this reward. Reads the project again; only meaningful while holding the lock.
+     *
+     * @param $record_id
+     * @return bool
+     */
+    private function rewardAlreadyReserved($record_id) {
+
+        $data = REDCap::getData($this->project_id, 'array', $record_id, array($this->fk_field), $this->fk_event_id);
+        return !empty($data[$record_id][$this->fk_event_id][$this->fk_field]);
     }
 
 

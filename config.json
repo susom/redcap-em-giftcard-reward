@@ -32,11 +32,6 @@
       "name": "Ihab Zeedia",
       "email": "ihabz@stanford.edu",
       "institution": "Stanford University"
-    },
-    {
-      "name": "Jae Lee",
-      "email": "jael@stanford.edu",
-      "institution": "Stanford University"
     }
   ],
 
@@ -61,10 +56,9 @@
   },
 
   "no-auth-pages": [
-    "src/DisplayReward",
-    "src/DailySummary",
-    "src/ProcessCron"
+    "src/DisplayReward"
   ],
+  "enable-no-auth-logging": true,
 
   "crons": [
     {

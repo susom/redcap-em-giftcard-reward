@@ -285,61 +285,236 @@ class GiftcardReward extends \ExternalModules\AbstractExternalModule
     /* CRON METHODS                                                                                                   */
     /******************************************************************************************************************/
     /**
-     * This function will be called by the Cron on a daily basis.  It will call DailySummary.php for each project that has
-     * this EM enabled via an API call (so that the project context is setup).
-     * @throws GuzzleException
+     * Native REDCap crons run in-process via giftCardDisplaySummaryCron() and giftCardLogicCheck().
+     * Direct HTTP access to src/ProcessCron.php and src/DailySummary.php is session-only (super user POST + CSRF) or CLI.
+     * On framework v12, ExternalModules::checkCSRFToken() validates redcap_external_module_csrf_token on authenticated POSTs;
+     * for defense-in-depth under REDCap 17.6+ (where System::checkCsrfToken() unsets $_POST['redcap_csrf_token'] and pushes
+     * a new token onto $_SESSION['redcap_csrf_token']), check gcr_csrf_token / X-CSRF-Token against $_SESSION['gcr_csrf_token']
+     * or any token in $_SESSION['redcap_csrf_token'].
+     */
+    public function isAuthorizedCronRequest(): bool
+    {
+        if (PHP_SAPI === 'cli') {
+            return true;
+        }
+        if (!defined('NOAUTH') && $this->isSuperUser() && (($_SERVER['REQUEST_METHOD'] ?? '') === 'POST')) {
+            $provided = $_POST['gcr_csrf_token'] ?? ($_SERVER['HTTP_X_CSRF_TOKEN'] ?? '');
+            $sessionToken = $_SESSION['gcr_csrf_token'] ?? '';
+            $redcapTokens = $_SESSION['redcap_csrf_token'] ?? null;
+            if (is_string($provided) && $provided !== '') {
+                if (is_string($sessionToken) && $sessionToken !== '' && hash_equals($sessionToken, $provided)) {
+                    return true;
+                }
+                if (is_array($redcapTokens)) {
+                    foreach ($redcapTokens as $rcToken) {
+                        if (is_string($rcToken) && $rcToken !== '' && hash_equals($rcToken, $provided)) {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+        return false;
+    }
+
+    public function runDailySummaryForProject($pid): void
+    {
+        $pid = (int)$pid;
+        if ($pid <= 0) {
+            return;
+        }
+
+        $gcr_pid = $this->getProjectSetting("gcr-pid", $pid);
+        if (empty($gcr_pid)) {
+            return;
+        }
+        $gcr_event_id = $this->getProjectSetting("gcr-event-id", $pid);
+        $alert_email = $this->getProjectSetting("alert-email", $pid);
+        $configs = $this->getSubSettings("rewards", $pid);
+        if (empty($configs)) {
+            return;
+        }
+
+        try {
+            $gcr_proj = new \Project($gcr_pid);
+            $gcr_proj->setRepeatingFormsEvents();
+            $gcr_event_id = $this->checkGiftCardLibEventId($gcr_proj, $gcr_event_id);
+
+            $gclib = new VerifyLibraryClass($gcr_pid, $gcr_event_id, $this);
+            [$valid, $message] = $gclib->verifyLibraryConfig();
+
+            if (!$valid) {
+                $this->emError($message);
+                \REDCap::logEvent($message, "", "", null, null, $pid);
+                return;
+            }
+        } catch (Exception $ex) {
+            $this->emError("Exception verifying Gift Card Library (pid=" . $gcr_pid . ") for project $pid - cannot create Daily Summary", $ex->getMessage());
+            \REDCap::logEvent("Exception verifying Gift Card Library (pid=" . $gcr_pid . ") for project $pid - cannot create Daily Summary", $ex->getMessage(), "", null, null, $pid);
+            return;
+        }
+
+        $body = '';
+        $yesterday = date('Y-m-d', strtotime("-1 days"));
+        foreach ($configs as $configNum => $config) {
+            if (empty($config['optout-daily-summary'])) {
+                $stats = $this->retrieveSummaryData($config, $gcr_pid, $gcr_event_id);
+                if (empty($stats)) {
+                    $this->emError("Skipping Daily Summary for project $pid, configuration " . ($configNum + 1) . " due to invalid or missing summary data.");
+                    continue;
+                }
+                $titleEsc = htmlspecialchars((string)$config['reward-title'], ENT_QUOTES, 'UTF-8');
+                $body .= "<br>";
+                $body .= "<h4>" . $this->tt("display_title", $pid, $titleEsc) . "</h4>";
+                $body .= "<ul>";
+                $body .= "<li>" . $this->tt("sent_yesterday", $yesterday, $stats['sent_yesterday']) . "</li>";
+                $body .= "<li>" . $this->tt("claimed_yesterday", $yesterday, $stats['claimed_yesterday']) . "</li>";
+                $body .= "<li>" . $this->tt("not_claimed_gt_7days", $stats['sent_gt7days_ago']) . "</li>";
+                $body .= "<li>" . $this->tt("not_claimed_le_7days", $stats['sent_lt7days_ago']) . "</li>";
+                $body .= "<li>" . $this->tt("not_available", $stats['not_ready']) . "</li>";
+                $body .= "<li>" . $this->tt("total_awarded", $stats['num_awarded']) . "</li>";
+                $body .= "<li>" . $this->tt("total_claimed", $stats['num_claimed']) . "</li>";
+                $body .= "<li>" . $this->tt("total_available", $stats['num_available']) . "</li>";
+                if (!empty($stats['brand'])) {
+                    $body .= "<ul>";
+                    foreach ($stats['brand'] as $brand => $count) {
+                        $body .= "<li>" . $this->tt("total_available_per_brand", htmlspecialchars((string)$brand, ENT_QUOTES, 'UTF-8'), $count) . "</li>";
+                    }
+                    $body .= "</ul>";
+                }
+                $body .= "</ul><br>";
+            } else {
+                $this->emLog("Skipping Daily Summary for project $pid, configuration " . ($configNum + 1));
+            }
+        }
+
+        if ($body !== '' && !empty($alert_email)) {
+            \REDCap::email($alert_email, $alert_email, "Gift Card Daily Summary for project $pid", $body);
+        }
+    }
+
+    public function runProcessCronForProject($pid): void
+    {
+        $pid = (int)$pid;
+        if ($pid <= 0) {
+            return;
+        }
+
+        $gc_pid = $this->getProjectSetting("gcr-pid", $pid);
+        if (empty($gc_pid)) {
+            return;
+        }
+        $gc_event_id = $this->getProjectSetting("gcr-event-id", $pid);
+        $alert_email = $this->getProjectSetting("alert-email", $pid);
+        $cc_email = $this->getProjectSetting("cc-email", $pid);
+        $configs = $this->getSubSettings("rewards", $pid);
+        if (empty($configs)) {
+            return;
+        }
+
+        $prevProj = $GLOBALS['Proj'] ?? null;
+        try {
+            $GLOBALS['Proj'] = new \Project($pid);
+
+            foreach ($configs as $config_num => $config_info) {
+                $use_cron = $config_info["enable-cron"];
+                $batch_processing = $config_info["batch-processing"];
+                if ($use_cron && empty($batch_processing)) {
+                    $this->emDebug("Running through LogicChecker for project $pid and config " . ($config_num + 1) . " with title " . $config_info["reward-title"]);
+                    try {
+                        $reward = new RewardInstance($this, $pid, $gc_pid, $gc_event_id, $alert_email, $cc_email, $config_info);
+                        $status = $reward->verifyConfig();
+                        if (!$status) {
+                            $message = "[Processing cron PID:" . $pid . "] Reward configuration " . $config_info["reward-title"] . " is invalid so cannot evaluate record logic!";
+                            $this->emError($message);
+                            \REDCap::logEvent($message, "", "", null, null, $pid);
+                            continue;
+                        }
+                    } catch (Exception $ex) {
+                        $this->emError("Cannot create instance of class RewardInstance. Exception message: " . $ex->getMessage());
+                        \REDCap::logEvent("Cannot create instance of class RewardInstance. Exception message: ", $ex->getMessage(), "", null, null, $pid);
+                        continue;
+                    }
+
+                    $fkField = $config_info['reward-fk-field'] ?? '';
+                    if (!is_string($fkField) || !preg_match('/^[a-zA-Z0-9_]+$/', $fkField)) {
+                        $this->emError("[Processing cron PID:$pid] Invalid reward-fk-field in config " . ($config_num + 1));
+                        continue;
+                    }
+                    $config_event_id = $config_info['reward-fk-event-id'];
+                    $filter = "[" . $fkField . "] = ''";
+                    $proj_data = \REDCap::getData($pid, 'array', null, null, $config_event_id, null, null, null, null, $filter);
+
+                    foreach ($proj_data as $record_id => $record_data) {
+                        $eligible = $reward->checkRewardStatus($record_id);
+                        if ($eligible) {
+                            $message = "[PID:" . $pid . "] - record $record_id is eligible for " . $config_info["reward-title"] . " reward.";
+                            $this->emDebug($message);
+                            [$rewardSent, $message] = $reward->processReward($record_id);
+
+                            if ($rewardSent) {
+                                $message = "Finished processing reward for [$pid] record $record_id for " . $config_info["reward-title"] . " reward.";
+                                $this->emDebug($message);
+                            } else {
+                                $message .= "<br>ERROR: Reward for [PID:$pid] record $record_id for " . $config_info["reward-title"] . " reward was not processed.";
+                                $this->emError($message);
+                                \REDCap::logEvent($message, "", "", null, null, $pid);
+                            }
+                        }
+                    }
+                } else {
+                    $this->emDebug("Project id $pid is not using cron or is using batch processing for config " . ($config_num + 1));
+                }
+            }
+        } finally {
+            $GLOBALS['Proj'] = $prevProj;
+        }
+    }
+
+    /**
+     * This function will be called by the Cron on a daily basis. It processes DailySummary in-process for each enabled project.
      */
     public function giftCardDisplaySummaryCron()
     {
-
-        // Find all the projects that are using the Gift Card Rewards EM
         $enabled = ExternalModules::getEnabledProjects($this->PREFIX);
 
         while ($row = $enabled->fetch_assoc()) {
-
-            $proj_id = $row['project_id'];
-
-            // Create the API URL to this project
-            $dailySummaryURL = $this->getUrl('src/DailySummary.php?pid=' . $proj_id, true, true);
-            $this->emDebug("Calling cron Daily Summary for project $proj_id at URL " . $dailySummaryURL);
-
-            // Call the project through the API so it will be in project context
-            $response = $this->getGuzzleClient()->get($dailySummaryURL);
+            $proj_id = (int)$row['project_id'];
+            $this->emDebug("Running Daily Summary in-process for project $proj_id");
+            try {
+                $this->runDailySummaryForProject($proj_id);
+            } catch (\Throwable $ex) {
+                // One project's problem must not stop the job for the others.
+                $this->emError("Daily Summary failed for project $proj_id: " . $ex->getMessage());
+                \REDCap::logEvent("Gift card Daily Summary failed", $ex->getMessage(), "", null, null, $proj_id);
+                continue;
+            }
             $this->emDebug("Completed Daily Summary for project $proj_id");
         }
     }
 
     /**
-     * This function will be called by the Cron on a daily basis at 9am.  It will retrieve the list of projects
-     * that have selected the 'Enable Logic Check through Cron' checkbox in the gift card project configuration. For each
-     * project, each record, that has not already sent out a gift card, will be checked to see if they are eligible.  If
-     * the record is eligible, a gift card will be dispersed to them.
-     * @throws GuzzleException
+     * This function will be called by the Cron on a daily basis at 9am. It processes ProcessCron in-process for each enabled project.
      */
     public function giftCardLogicCheck()
     {
-
         $this->emDebug("Starting Gift Card Logic Cron");
 
-        // Find all the projects that are using the Gift Card Rewards EM
         $enabled = ExternalModules::getEnabledProjects($this->PREFIX);
 
-        //while($row = db_fetch_assoc($enabled)) {
         while ($row = $enabled->fetch_assoc()) {
-
-            // Loop over each project where gift card is enabled
-            $proj_id = $row['project_id'];
-
-            // Create the API URL to this project.
-            $processCronURL = $this->getUrl('src/ProcessCron.php?pid=' . $proj_id, true, true);
-            $this->emDebug("Calling cron ProcessCron for project $proj_id at URL " . $processCronURL);
-
-            // Call the project through the API so it will be in project context.
-            $response = $this->getGuzzleClient()->get($processCronURL);
+            $proj_id = (int)$row['project_id'];
+            $this->emDebug("Running ProcessCron in-process for project $proj_id");
+            try {
+                $this->runProcessCronForProject($proj_id);
+            } catch (\Throwable $ex) {
+                // One project's problem must not stop the job for the others.
+                $this->emError("ProcessCron failed for project $proj_id: " . $ex->getMessage());
+                \REDCap::logEvent("Gift card ProcessCron failed", $ex->getMessage(), "", null, null, $proj_id);
+                continue;
+            }
             $this->emDebug("Completed ProcessCron for project $proj_id");
         }
-
-
     }
 
     public function getVerifyLibraryClass($gcr_pid, $gcr_event_id, $module): VerifyLibraryClass
@@ -417,11 +592,16 @@ class GiftcardReward extends \ExternalModules\AbstractExternalModule
         $today = strtotime(date('Y-m-d'));
 
         // Make sure we only retrieve the records that pertain to this configuration (based on gift card amount) and title
-        $filter = "[amount] = '" . $config['reward-amount'] . "'";
+        $rewardAmount = (string)($config['reward-amount'] ?? '');
+        if ($rewardAmount !== '' && !preg_match('/^[0-9]+(?:\.[0-9]+)?$/', $rewardAmount)) {
+            $this->emError("Invalid reward-amount format for DailySummary [pid:$gcr_pid]");
+            return array();
+        }
+        $filter = "[amount] = '" . $rewardAmount . "'";
 
         $data = \REDCap::getData($gcr_pid, 'array', null, null, $gcr_event_id, null, null, null, null, $filter);
+        $brand_type = array();
         if (!empty($data)) {
-            $brand_type = array();
             foreach ($data as $record_id => $event_info) {
                 foreach ($event_info as $event_id => $record) {
 

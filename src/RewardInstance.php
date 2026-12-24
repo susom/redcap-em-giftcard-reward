@@ -90,10 +90,17 @@ class RewardInstance
 
         } catch (Exception $ex) {
             $this->module->emError("Exception caught initializing Reward Instance for project $this->project_id, with error: " . json_encode($ex));
-            \REDCap::logEvent("Exception caught initializing Reward Instance for project $this->project_id", "with error: " . json_encode($ex));
+            $this->logToProject("Exception caught initializing Reward Instance for project $this->project_id", "with error: " . json_encode($ex));
         }
     }
 
+
+    /**
+     * Write to the logging page of the study project, also when no project is open (scheduled job).
+     */
+    private function logToProject($description, $details = '') {
+        REDCap::logEvent($description, $details, '', null, null, $this->project_id);
+    }
 
     private function getEmailEventId() {
         global $Proj;
@@ -224,7 +231,7 @@ class RewardInstance
                 !is_null($Proj->RepeatingFormsEvents[$this->email_event_id][$email_form])) {
                 $message .= "<li>Email address cannot be on a form that is repeating or in a repeating event.</li>";
                 $this->module->emError("Email address cannot be on a form that is repeating or in a repeating event.");
-                \REDCap::logEvent("Email address cannot be on a form that is repeating or in a repeating event.");
+                $this->logToProject("Email address cannot be on a form that is repeating or in a repeating event.");
             }
         }
 
@@ -249,7 +256,7 @@ class RewardInstance
             $record = array_keys($data)[0];
             if (empty($record)) {
                 $this->module->emError("There are no records to test the gift card logic '" . $this->logic . "' for pid $this->project_id");
-                \REDCap::logEvent("There are no records to test the gift card logic '" . $this->logic . "' for pid $this->project_id");
+                $this->logToProject("There are no records to test the gift card logic '" . $this->logic . "' for pid $this->project_id");
                 $message .= "<li>Reward logic (" . $this->logic . ") cannot be confirmed to be valid because there are no records to check against.</li>";
             } else {
                 $valid = $this->checkRewardStatus($record);
@@ -314,7 +321,7 @@ class RewardInstance
         // This path is used to test out the logic to make sure it is configured correctly
         if (empty($record)) {
             $this->module->emError("Entered record id is null so gift card logic '" . $this->logic . "' for pid $this->project_id cannot be performed.");
-            \REDCap::logEvent("Entered record id is null so gift card logic '" . $this->logic . "' for pid $this->project_id cannot be performed.");
+            $this->logToProject("Entered record id is null so gift card logic '" . $this->logic . "' for pid $this->project_id cannot be performed.");
             return $status;
         } else {
 
@@ -377,7 +384,7 @@ class RewardInstance
             }
         } else {
             $this->module->emError("The field " . $this->brand_field . " needs to be a dropdown or radio field with list of brand names.");
-            \REDCap::logEvent("The field " . $this->brand_field . " needs to be a dropdown or radio field with list of brand names.");
+            $this->logToProject("The field " . $this->brand_field . " needs to be a dropdown or radio field with list of brand names.");
         }
     }
 
@@ -429,7 +436,7 @@ class RewardInstance
             }
         } catch (Exception $ex) {
             $this->module->emError("Exception encountered when processing reward: " . $ex->getMessage());
-            \REDCap::logEvent("Exception encountered when processing reward: " ,  $ex->getMessage());
+            $this->logToProject("Exception encountered when processing reward: " ,  $ex->getMessage());
             $message .= "<br>Exception encountered! Please contact a REDCap administrator.";
         } finally {
             $this->module->emDebug("In finally: Before releasing lock");
@@ -587,8 +594,10 @@ class RewardInstance
 
         // Check to see if this email address already received a gift card or if the checkbox
         // is checked that allows an email to receive multiple rewards.
-        if (REDCap::isLongitudinal()) {
-            $event_names = REDCap::getEventNames(true, false);
+        // REDCap::isLongitudinal() and getEventNames() need a project in the page address, and the scheduled job has none.
+        $proj = new Project($this->project_id);
+        if ($proj->longitudinal) {
+            $event_names = $proj->getUniqueEventNames();
             $this->email_event_id = intval($this->email_event_id);
 
             $projFilter = "[" . $event_names[$this->email_event_id] . "][" . $this->email_field . "] = '" . $this->email_address . "'" .
@@ -606,7 +615,7 @@ class RewardInstance
             if (!empty($projData)) {
                 $message = "Duplicate email address $this->email_address for reward $this->title and record $record_id";
                 // log that this email was rewarded multiple giftcards.
-                \REDCap::logEvent($message);
+                $this->logToProject($message);
 
                 // Update the status for this record to say they were not sent a reward because it is a duplicate
                 $record[$record_id][$this->fk_event_id][$this->gc_status] = 'Duplicate email';
@@ -788,11 +797,11 @@ class RewardInstance
         $emailTo = $this->email_address;
         $emailFrom = $this->email_from;
         $subject = $this->email_verification_subject;
-        $emailSubject = Piping::replaceVariablesInLabel($subject, $record_id, $this->fk_event_id, array(), false, null, false, false);
+        $emailSubject = Piping::replaceVariablesInLabel($subject, $record_id, $this->fk_event_id, array(), false, null, $this->project_id, false);
 
         if (!empty($this->email_verification_header)) {
             $body = $this->email_verification_header . "<br>" . $bodyDescription;
-            $emailBody = Piping::replaceVariablesInLabel($body, $record_id, $this->fk_event_id, array(), false, null, false, false);
+            $emailBody = Piping::replaceVariablesInLabel($body, $record_id, $this->fk_event_id, array(), false, null, $this->project_id, false);
         } else {
             $emailBody = $bodyDescription;
         }
@@ -839,7 +848,7 @@ class RewardInstance
                 "CC:"       => $ccEmail
             );
             $this->module->emError("Attempted to send email to $emailTo but received error.", json_encode($email));
-            \REDCap::logEvent("Attempted to send email to $emailTo but received error.", json_encode($email));
+            $this->logToProject("Attempted to send email to $emailTo but received error.", json_encode($email));
         }
 
         return $status;

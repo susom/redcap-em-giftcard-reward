@@ -325,9 +325,15 @@ class GiftcardReward extends \ExternalModules\AbstractExternalModule
         }
 
         $gcr_pid = $this->getProjectSetting("gcr-pid", $pid);
+        if (empty($gcr_pid)) {
+            return;
+        }
         $gcr_event_id = $this->getProjectSetting("gcr-event-id", $pid);
         $alert_email = $this->getProjectSetting("alert-email", $pid);
         $configs = $this->getSubSettings("rewards", $pid);
+        if (empty($configs)) {
+            return;
+        }
 
         try {
             $gcr_proj = new \Project($gcr_pid);
@@ -339,12 +345,12 @@ class GiftcardReward extends \ExternalModules\AbstractExternalModule
 
             if (!$valid) {
                 $this->emError($message);
-                \REDCap::logEvent($message);
+                \REDCap::logEvent($message, "", "", null, null, $pid);
                 return;
             }
         } catch (Exception $ex) {
             $this->emError("Exception verifying Gift Card Library (pid=" . $gcr_pid . ") for project $pid - cannot create Daily Summary", $ex->getMessage());
-            \REDCap::logEvent("Exception verifying Gift Card Library (pid=" . $gcr_pid . ") for project $pid - cannot create Daily Summary", $ex->getMessage());
+            \REDCap::logEvent("Exception verifying Gift Card Library (pid=" . $gcr_pid . ") for project $pid - cannot create Daily Summary", $ex->getMessage(), "", null, null, $pid);
             return;
         }
 
@@ -395,10 +401,16 @@ class GiftcardReward extends \ExternalModules\AbstractExternalModule
         }
 
         $gc_pid = $this->getProjectSetting("gcr-pid", $pid);
+        if (empty($gc_pid)) {
+            return;
+        }
         $gc_event_id = $this->getProjectSetting("gcr-event-id", $pid);
         $alert_email = $this->getProjectSetting("alert-email", $pid);
         $cc_email = $this->getProjectSetting("cc-email", $pid);
         $configs = $this->getSubSettings("rewards", $pid);
+        if (empty($configs)) {
+            return;
+        }
 
         $prevProj = $GLOBALS['Proj'] ?? null;
         try {
@@ -415,12 +427,12 @@ class GiftcardReward extends \ExternalModules\AbstractExternalModule
                         if (!$status) {
                             $message = "[Processing cron PID:" . $pid . "] Reward configuration " . $config_info["reward-title"] . " is invalid so cannot evaluate record logic!";
                             $this->emError($message);
-                            \REDCap::logEvent($message);
+                            \REDCap::logEvent($message, "", "", null, null, $pid);
                             continue;
                         }
                     } catch (Exception $ex) {
                         $this->emError("Cannot create instance of class RewardInstance. Exception message: " . $ex->getMessage());
-                        \REDCap::logEvent("Cannot create instance of class RewardInstance. Exception message: ", $ex->getMessage());
+                        \REDCap::logEvent("Cannot create instance of class RewardInstance. Exception message: ", $ex->getMessage(), "", null, null, $pid);
                         continue;
                     }
 
@@ -446,7 +458,7 @@ class GiftcardReward extends \ExternalModules\AbstractExternalModule
                             } else {
                                 $message .= "<br>ERROR: Reward for [PID:$pid] record $record_id for " . $config_info["reward-title"] . " reward was not processed.";
                                 $this->emError($message);
-                                \REDCap::logEvent($message);
+                                \REDCap::logEvent($message, "", "", null, null, $pid);
                             }
                         }
                     }
@@ -469,7 +481,14 @@ class GiftcardReward extends \ExternalModules\AbstractExternalModule
         while ($row = $enabled->fetch_assoc()) {
             $proj_id = (int)$row['project_id'];
             $this->emDebug("Running Daily Summary in-process for project $proj_id");
-            $this->runDailySummaryForProject($proj_id);
+            try {
+                $this->runDailySummaryForProject($proj_id);
+            } catch (\Throwable $ex) {
+                // One project's problem must not stop the job for the others.
+                $this->emError("Daily Summary failed for project $proj_id: " . $ex->getMessage());
+                \REDCap::logEvent("Gift card Daily Summary failed", $ex->getMessage(), "", null, null, $proj_id);
+                continue;
+            }
             $this->emDebug("Completed Daily Summary for project $proj_id");
         }
     }
@@ -486,7 +505,14 @@ class GiftcardReward extends \ExternalModules\AbstractExternalModule
         while ($row = $enabled->fetch_assoc()) {
             $proj_id = (int)$row['project_id'];
             $this->emDebug("Running ProcessCron in-process for project $proj_id");
-            $this->runProcessCronForProject($proj_id);
+            try {
+                $this->runProcessCronForProject($proj_id);
+            } catch (\Throwable $ex) {
+                // One project's problem must not stop the job for the others.
+                $this->emError("ProcessCron failed for project $proj_id: " . $ex->getMessage());
+                \REDCap::logEvent("Gift card ProcessCron failed", $ex->getMessage(), "", null, null, $proj_id);
+                continue;
+            }
             $this->emDebug("Completed ProcessCron for project $proj_id");
         }
     }

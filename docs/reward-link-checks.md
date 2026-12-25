@@ -21,5 +21,3 @@ cards as they were.
   library field `reward_email_addr`.
 - The reward header keeps text formatting and pictures from the rich text editor. Scripts, event handlers and positioning are removed.
 - Values and Smart Variables (`[record-name]`) in the header and subject are filled in as plain text.
-
-Tests: `e2e/claim-page.js` with `verify plain claimed` (see `e2e-testing.md`).

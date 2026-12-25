@@ -54,9 +54,9 @@ participant. Enough information is saved in the library and study projects to ea
 Once a participant reaches a reward milestone, they will receive an email with customizable text. At the bottom of the email a link to a webpage that
 will display their reward is inserted. This email text is specified in the External Module configuration file and can use piping for personalization.
 
-Once the participant clicks on the email link, a webpage will be launched that contains their reward code.  From this webpage, participants
-will be able to email that reward code to themselves (or someone else) so they have a copy of the code. The email address that is sent a copy of the
-reward code will be stored in the library project.
+Once the participant clicks on the email link, a webpage opens with a "Claim reward" button. Pressing it shows the reward code and marks the reward as claimed.
+From this webpage, participants can email the reward code to themselves so they have a copy. It is sent only to the email address stored in their
+study record, and that address is saved in the library project.
 
 ## Features
 This module is able to send multiple rewards per project.  For instance, if your study grants a reward after filling out a Baseline
@@ -81,8 +81,8 @@ which is dispersed to participants, can be imported into the project from a csv 
 The gift card library project supports several statuses for each gift card record.  When the information is entered into the
 library but is not yet ready to be sent, the status of 'Not Ready' can be used.  When the gift cards are available to be
 used for the project, they are set in 'Ready' status.  When a participant becomes eligible for a reward and is sent a
-reward email with a link to the reward, the status becomes 'Reserved'.  When the link in the email is selected and the 
-reward is displayed on a webpage, the status is 'Claimed'. In this case, the status of Claimed does not mean it was redeemed, it
+reward email with a link to the reward, the status becomes 'Reserved'.  When the participant opens the link and presses
+"Claim reward", the status is 'Claimed'. In this case, the status of Claimed does not mean it was redeemed, it
 just means that the participant has the information to redeem the gift card.
 
 The gift card library project supports sending participants the actual reward code so they can redeem the reward.  It also
@@ -91,7 +91,7 @@ supports entering a link to a third party website where they can redeem the rewa
 participants can click on the link to retrieve their reward from the 3rd party site. When using links, the redemption 
 of the reward is outside of Redcap so the status of the reward will stay at 'Reserved' and will not change to 'Claimed'.
 
-When the reward is an alphanumeric string, then Redcap will track when the user clicks on the link in the email and turns
+When the reward is an alphanumeric string, then Redcap will track when the user presses "Claim reward" on the reward page and turns
 the status to 'Claimed'.
 
 If a gift card was erroneously sent out, the gift card record can be reset to 'Ready' and the record can be re-used. The
@@ -190,21 +190,21 @@ Once a participant is found eligible, the following steps will be performed:
     
 - An unused reward record meeting the monetary (and brand) requirement(s) in the Gift Card Library, will be placed in Reserved status for this card entry.
 - The participant will receive an email with a link included to their reward gift card
-- Once the participant clicks on the link, the reward will be display on a webpage
+- Once the participant opens the link and presses "Claim reward", the reward is displayed on a webpage
 - The Gift Card Library project record will update the status of the record to Claimed with a timestamp
 - The Gift Card Project record will update the reward status to Claimed
  
-Once the participant clicks on the link received in the rewards email, the reward display appears as follows:
+Once the participant opens the link received in the rewards email and presses "Claim reward", the reward display appears as follows:
 
 ![RewardDisplay](img/reward_display.png)
 
-Participants have the option to send themselves or someone else a copy of the reward number for future reference.
+Participants can send themselves a copy of the reward number for future reference.
 
 ## Administration
 
 **Control Center → “Gift Cards: Backfill Reward Email Address”** finds Gift Card Libraries whose
 issued rewards are missing *Email Address where reward was sent* (and the url the participant was
-sent), and repairs them. Administrators only; scan first, then apply. Rewards issued before v3.2.1
+sent), and repairs them. Administrators only; scan first, then apply. Rewards issued before v3.5.0
 are affected on any library whose `egift_number` values are vendor links.
 See [docs/backfill-tool.md](docs/backfill-tool.md).
 
@@ -245,15 +245,18 @@ This module uses the Internationalization framework.  There is an English.ini fi
 
 End-to-end Playwright specs live in `e2e/`, driven by a PHP fixture in `scripts/`. They cover both
 library shapes — a card whose `egift_number` is a vendor URL, and one that is a plain redemption
-code routed through the module's claim page. See [docs/e2e-testing.md](docs/e2e-testing.md).
+code routed through the module's claim page. The tests are in the
+[GitHub repository](https://github.com/susom/redcap-em-giftcard-reward) and are not part of the release download.
 
 ## Documentation
 
 | doc | about |
 |---|---|
-| [docs/e2e-testing.md](docs/e2e-testing.md) | running the end-to-end tests, and the fixture |
+| [docs/upgrade-3.5.0.md](docs/upgrade-3.5.0.md) | what changes when you upgrade from 3.4.0 |
 | [docs/backfill-tool.md](docs/backfill-tool.md) | the Control Center page and CLI that repair libraries missing `reward_email_addr` / `url` |
-| [docs/2026-09-14-reward-email-addr-not-populated.md](docs/2026-09-14-reward-email-addr-not-populated.md) | why `reward_email_addr` and `url` were never written for link-style gift cards, and the fix |
+| [docs/reward-link-checks.md](docs/reward-link-checks.md) | what the reward page checks, and how claiming works |
+| [docs/duplicate-awards.md](docs/duplicate-awards.md) | one card per person when saves overlap |
+| [docs/scheduled-jobs.md](docs/scheduled-jobs.md) | how the two scheduled jobs run |
 
 ## Future Enhancements
     - Add the ability for projects to download a standard Gift Card Library Template automatically

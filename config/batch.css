@@ -23,3 +23,12 @@ table {
 td, th {
     text-align: left;
 }
+.batch-table {
+    max-width: 100%;
+    overflow-x: auto;
+    margin-bottom: 24px;
+}
+
+.batch-table td {
+    overflow-wrap: anywhere;
+}

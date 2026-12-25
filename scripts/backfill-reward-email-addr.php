@@ -1,4 +1,5 @@
 <?php
+namespace Stanford\GiftcardReward;
 
 /**
  * CLI front-end to the Gift Card Library backfill.
@@ -57,7 +58,7 @@ foreach ($ARGS as $a) {
  */
 $REWARD_PID = null;
 foreach ($ARGS as $a) {
-    if (str_starts_with((string) $a, '--reward-pid=')) {
+    if (strpos((string) $a, '--reward-pid=') === 0) {
         $REWARD_PID = (int) substr((string) $a, strlen('--reward-pid='));
     }
 }
@@ -74,8 +75,6 @@ if ($PID > 0) {
 define('NOAUTH', true);
 require_once gcr_find_redcap_connect();
 require_once dirname(__DIR__) . '/src/BackfillEmailAddr.php';
-
-use Stanford\GiftcardReward\BackfillEmailAddr;
 
 function gcr_find_redcap_connect(): string
 {
@@ -131,32 +130,32 @@ if ($OVERVIEW) {
 
 $plan = $backfill->scanProject($PID, $REWARD_PID);
 
-echo "\nGift Card Library backfill — project $PID, library " . $plan['library'] . ", event " . $plan['event'] . "\n";
-echo "matching library rows whose reward_pid = " . $plan['reward_pid'] . "\n";
-echo $APPLY ? "MODE: APPLY (writing)\n\n" : "MODE: dry run (nothing will be written; pass --apply to write)\n\n";
+fwrite(STDOUT, "\nGift Card Library backfill — project $PID, library " . $plan['library'] . ", event " . $plan['event'] . "\n");
+fwrite(STDOUT, "matching library rows whose reward_pid = " . $plan['reward_pid'] . "\n");
+fwrite(STDOUT, $APPLY ? "MODE: APPLY (writing)\n\n" : "MODE: dry run (nothing will be written; pass --apply to write)\n\n");
 
 if ($plan['error'] !== null) {
     fwrite(STDERR, $plan['error'] . "\n");
     exit(1);
 }
 
-echo "reward_email_addr to fill: " . count($plan['emails']) . "\n";
+fwrite(STDOUT, "reward_email_addr to fill: " . count($plan['emails']) . "\n");
 foreach ($plan['emails'] as $rec => $email) {
-    echo "  $rec  <-  $email\n";
+    fwrite(STDOUT, "  $rec  <-  $email\n");
 }
-echo "\nurl to fill (egift_number is itself the link): " . count($plan['urls']) . "\n";
+fwrite(STDOUT, "\nurl to fill (egift_number is itself the link): " . count($plan['urls']) . "\n");
 foreach ($plan['urls'] as $rec => $u) {
-    echo "  $rec  <-  " . substr($u, 0, 72) . "\n";
+    fwrite(STDOUT, "  $rec  <-  " . substr($u, 0, 72) . "\n");
 }
 if ($plan['skipped'] !== []) {
-    echo "\nskipped: " . count($plan['skipped']) . "\n";
+    fwrite(STDOUT, "\nskipped: " . count($plan['skipped']) . "\n");
     foreach ($plan['skipped'] as $rec => $why) {
-        echo "  $rec  --  $why\n";
+        fwrite(STDOUT, "  $rec  --  $why\n");
     }
 }
 
 if (!$APPLY) {
-    echo "\nDry run complete. Re-run with --apply to write these values.\n";
+    fwrite(STDOUT, "\nDry run complete. Re-run with --apply to write these values.\n");
     exit(0);
 }
 
@@ -165,4 +164,4 @@ if ($res['errors'] !== []) {
     fwrite(STDERR, "\nsaveData reported errors: " . json_encode($res['errors']) . "\n");
     exit(1);
 }
-echo "\nWrote " . $res['written'] . " library record(s).\n";
+fwrite(STDOUT, "\nWrote " . $res['written'] . " library record(s).\n");

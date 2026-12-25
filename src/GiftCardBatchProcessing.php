@@ -6,11 +6,26 @@ require_once $module->getModulePath() .  "src/BatchProcessingInstance.php";
 
 use \Exception;
 use \REDCap;
-use \UserRights;
 
-$pid     = isset($_GET['pid']) && !empty($_GET['pid']) ? filter_var($_GET['pid'], FILTER_SANITIZE_NUMBER_INT) : null;
-$action  = isset($_POST['action']) && !empty($_POST['action']) ? filter_var($_POST['action'], FILTER_SANITIZE_STRING) : null;
-$records = isset($_POST['records']) && !empty($_POST['records']) ? filter_var($_POST['records'], FILTER_SANITIZE_STRING) : null;
+// The project menu shows this page to people with Project Design rights. The page itself asks for the same.
+$rights = $module->isSuperUser() ? array('design' => 1) : $module->framework->getRights(USERID);
+if (empty($rights['design'])) {
+    http_response_code(403);
+    exit('Access Denied');
+}
+
+$pid    = (int) $module->getProjectId();
+$action = (isset($_POST['action']) && is_string($_POST['action'])) ? $_POST['action'] : null;
+
+// The form carries this page's own token, which works the same on every REDCap version
+if (empty($_SESSION['gcr_batch_token'])) {
+    $_SESSION['gcr_batch_token'] = bin2hex(random_bytes(32));
+}
+$batchToken = $_SESSION['gcr_batch_token'];
+if ($action === 'process'
+    && !(isset($_POST['batch_token']) && is_string($_POST['batch_token']) && hash_equals($batchToken, $_POST['batch_token']))) {
+    $action = null;
+}
 
 $stylesheet = $module->getUrl('config/batch.css', true, true);
 
@@ -25,21 +40,16 @@ if ($action == "process") {
     $alert_email = $module->getProjectSetting("alert-email");
     $cc_email = $module->getProjectSetting("cc-email");
 
-    // Save each record so the gift cards will be processed
-    $post_values = filter_var_array($_POST, FILTER_SANITIZE_STRING);
-    unset($post_values['action']);
-    foreach($post_values as $config => $records) {
+    // Process the selected records of each configuration. The form sends them as batch_records[configuration number][]
+    $selected = (isset($_POST['batch_records']) && is_array($_POST['batch_records'])) ? $_POST['batch_records'] : array();
+    foreach ($selected as $select_index => $records) {
 
-        $selected_config = array();
-        $select_index = null;
-        foreach($configs as $index => $one_config) {
-            $label_nospace = str_replace(' ', '-', $one_config['reward-title']);
-            $label_name = $label_nospace . '^' . 'records';
-            if ($config == $label_name) {
-                $selected_config = $one_config;
-                $select_index = $index;
-                break;
-            }
+        if (!isset($configs[$select_index]) || !is_array($records)) {
+            continue;
+        }
+        $selected_config = $configs[$select_index];
+        if (empty($selected_config['batch-processing']) || !empty($selected_config['dont-send-email'])) {
+            continue;
         }
 
         // Process this config for the selected records to send out the gift cards
@@ -48,7 +58,7 @@ if ($action == "process") {
             $GCInstance = $module->getRewardInstance($select_index, $module, $pid, $gcr_pid, $gcr_event_id, $alert_email, $cc_email, $selected_config);
             $GCInstance->verifyConfig();
 
-            foreach ($records as $record) {
+            foreach (array_filter($records, 'is_string') as $record) {
 
                 // Make sure this record still needs to be processed and if so, process it
                 $status = $GCInstance->checkRewardStatus($record);

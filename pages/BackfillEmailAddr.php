@@ -60,21 +60,8 @@ if ($pid !== 0 && !array_key_exists($pid, $projects)) {
 if ($pid !== 0 && ($_SERVER['REQUEST_METHOD'] ?? '') === 'POST' && ($_POST['action'] ?? '') === 'apply') {
 
     /**
-     * CSRF, checked with a token this page owns end to end.
-     *
-     * Neither surrounding layer can be relied on here, and both were measured rather than assumed
-     * on REDCap 17.2.3:
-     *   - REDCap core's System::checkCsrfToken() exempts anything under /ExternalModules/ from the
-     *     check, and then ends with an UNCONDITIONAL
-     *     `unset($_POST['redcap_csrf_token'], $_GET['redcap_csrf_token'])`. So module pages never
-     *     see that field; validating it rejects every legitimate POST.
-     *   - ExternalModules/index.php does call $framework->checkCSRFToken($page), and a POST with no
-     *     token at all is refused — but a POST carrying a *forged*
-     *     `redcap_external_module_csrf_token` was accepted, and wrote. Presence, not validity.
-     *
-     * So this page mints its own single-use-per-render nonce, keeps it in the session, and
-     * compares it with hash_equals(). e2e/backfill-page.js forges it and asserts nothing is
-     * written. If a future REDCap tightens the framework check, this simply becomes redundant.
+     * The form carries this page's own token next to the framework's, so the check works the same on
+     * every REDCap version. The last few tokens are kept in the session and compared with hash_equals().
      */
     $posted = (string) ($_POST['gcb_token'] ?? '');
     $known  = (array) ($_SESSION[GCB_TOKEN_KEY] ?? []);
@@ -145,7 +132,7 @@ $selfUrl = $module->getUrl('pages/BackfillEmailAddr.php');
 
     <h3>Gift Card Library — backfill “Email Address where reward was sent”</h3>
     <p class="gcb-lede">
-        Until v3.2.1 the module only recorded the recipient’s address when a participant opened the
+        Until v3.5.0 the module only recorded the recipient’s address when a participant opened the
         module’s own claim page. Libraries whose <code>egift_number</code> is already a vendor link
         never produce a claim page — the card travels in the email itself — so those rows were left
         with an empty <code>reward_email_addr</code> and an empty <code>url</code>. The fix records
@@ -287,7 +274,7 @@ $selfUrl = $module->getUrl('pages/BackfillEmailAddr.php');
             // non-default value is selected loses the only on-screen explanation of why rows are
             // being written under someone else's pid.
             // The default view is exactly where this matters most: if the library's issued rows all
-            // say 33646 and you are looking at project 265, the counts read zero and the page looks
+            // say 1234 and you are looking at project 265, the counts read zero and the page looks
             // like it has nothing to do. So also show it when the SELECTED reward_pid has no rows.
             $showBreakdown = count($breakdown) > 1
                 || (int) $plan['reward_pid'] !== $pid
@@ -337,12 +324,8 @@ $selfUrl = $module->getUrl('pages/BackfillEmailAddr.php');
                 <form method="post" action="<?php echo $e($selfUrl . '&gc_pid=' . $pid . '&reward_pid=' . (int) $plan['reward_pid']); ?>"
                       onsubmit="return confirm('Write <?php echo count($plan['emails']); ?> address(es) and <?php echo count($plan['urls']); ?> url(s) into library <?php echo (int) $library; ?>?');">
                     <input type="hidden" name="action" value="apply">
-                    <!-- Two tokens. `redcap_external_module_csrf_token` is what the EM framework
-                         looks for (its presence is required, though its validity was not enforced
-                         on 17.2.3), and `gcb_token` is this page's own nonce, which IS checked.
-                         REDCap's `redcap_csrf_token` is unusable here — core unsets it from $_POST
-                         before module code runs. See the note at the top of this file. -->
-                    <input type="hidden" name="redcap_external_module_csrf_token" value="<?php echo $e($module->getCSRFToken()); ?>">
+                    <!-- The framework's token, and this page's own token (see the note at the top of this file). -->
+                    <input type="hidden" name="redcap_csrf_token" value="<?php echo $e($module->getCSRFToken()); ?>">
                     <input type="hidden" name="gcb_token" value="<?php echo $e($gcbToken); ?>">
 
                     <button type="submit" class="btn btn-primary">Apply to library <?php echo (int) $library; ?></button>

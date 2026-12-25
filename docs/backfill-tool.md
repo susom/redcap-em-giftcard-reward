@@ -1,6 +1,6 @@
 # Backfilling “Email Address where reward was sent”
 
-Rewards issued before v3.2.1 left two Gift Card Library columns empty:
+Rewards issued before v3.5.0 left two Gift Card Library columns empty:
 `reward_email_addr` and `url`. This repairs them. It is not specific to one study — every project
 whose library holds link-style gift cards has the same blank columns.
 
@@ -52,7 +52,7 @@ selectable value, badged *not a project here*.
 php scripts/backfill-reward-email-addr.php --overview          # same table as the page
 php scripts/backfill-reward-email-addr.php <pid>               # dry run, lists every value
 php scripts/backfill-reward-email-addr.php <pid> --apply
-php scripts/backfill-reward-email-addr.php <pid> --reward-pid=33646 --apply   # a restored copy
+php scripts/backfill-reward-email-addr.php <pid> --reward-pid=1234 --apply   # a restored copy
 ```
 
 Dry run is the default; `--apply` is the only thing that writes.
@@ -89,37 +89,16 @@ governs the framework's own dispatcher, not Apache.
 
 The last one is the common case, and it is also worth reading as a **configuration check**: if a
 whole configuration's rows skip with "no value in `<field>`", that configuration's *Reward Email
-Address Field* may be pointing at the wrong field. On the SPARCLE copy two rows skip on
-`ies_purpose_v2`, which is a descriptive field with no data at all.
+Address Field* may be pointing at the wrong field. A descriptive field, for example, never
+holds a value.
 
-## A note on CSRF, for whoever maintains this next
+## Form token
 
-The Apply button writes participant data, so it needs real CSRF protection, and on REDCap 17.2.3
-**neither surrounding layer provides it**. Both of these were measured, not read:
-
-- REDCap core's `System::checkCsrfToken()` exempts anything under `/ExternalModules/` from the
-  check (`$isExtModPage`), and then ends with an **unconditional**
-  `unset($_POST['redcap_csrf_token'], $_GET['redcap_csrf_token'])`. Module pages therefore never
-  see that field at all — a page-level check of it rejects every legitimate POST. (This page tried
-  exactly that and refused its own Apply until the cause was found.)
-- `ExternalModules/index.php` does call `$framework->checkCSRFToken($page)`, and a POST with **no**
-  token is refused with `em_errors_184`. But a POST carrying a **forged**
-  `redcap_external_module_csrf_token` was accepted and wrote 92 rows. Presence, not validity.
-
-So the page mints its own nonce (`gcb_token`), keeps the last few in `$_SESSION`, and compares with
-`hash_equals()`. `e2e/backfill-page.js` case **B11c** forges it and asserts nothing is written — if
-that test ever starts failing, the write is unprotected. The framework token is still emitted, so
-if a future REDCap tightens its check the page simply gets a second layer.
-
-The same gap applies to the module's existing **Batch Processing** page (`config/batch.php`), which
-posts `redcap_csrf_token` — a field nothing can check. It was verified to still work (the framework
-accepts the request), so it is not broken; it is unprotected. Worth the same treatment, but it is
-a separate change from this one.
+The Apply form carries its own token (`gcb_token`) next to the framework's `redcap_csrf_token`. The page keeps the
+last few tokens in the session and compares with `hash_equals()`, so it works the same on every REDCap version. The Batch
+Processing page does the same with `batch_token`.
 
 ## Testing
 
-`e2e/backfill-page.js` drives the page as a throwaway super user: overview, the orphaned-`reward_pid`
-panel, a scan, a real Apply, the re-scan afterwards, mobile layout, and that an ordinary user is
-refused outright. `scripts/e2e-backfill-fixture.php` snapshots the library columns first and
-restores them verbatim on teardown — the test presses Apply on real rows. See
-[e2e-testing.md](e2e-testing.md).
+The browser tests for this page are in the [GitHub repository](https://github.com/susom/redcap-em-giftcard-reward), not in the
+release download.

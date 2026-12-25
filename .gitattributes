@@ -1,0 +1,6 @@
+# Tests stay in the repository but are left out of the release download.
+/.gitattributes export-ignore
+/e2e export-ignore
+/scripts/e2e-backfill-fixture.php export-ignore
+/scripts/e2e-giftcard-fixture.php export-ignore
+/docs/e2e-testing.md export-ignore

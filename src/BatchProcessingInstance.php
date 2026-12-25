@@ -28,8 +28,8 @@ class BatchProcessingInstance
         $this->config_event_id = $event_id;
         $this->event_name = REDCap::getEventNames(true, true, $this->config_event_id);
 
-        // Make the config name something we can use as an id
-        $this->label = str_replace(' ', '-', $this->config_name);
+        // The id of the table on the page
+        $this->label = 'gc-config-' . (int) $configNum;
 
         // This is a comma separated list so put them into an array
         $batch_display_fields = $this->config['display-field-list'];
@@ -75,10 +75,10 @@ class BatchProcessingInstance
 
             $html = '<div class="pl-lg-5 pt-lg-5">';
             $html .= $this->getTitle();
-            $html .= '<table id="' . $this->label . '" colspan="' . count($this->field_display_list) . '">';
+            $html .= '<div class="batch-table"><table id="' . $this->label . '" colspan="' . count($this->field_display_list) . '">';
             $html .= '<tr>';
             foreach($this->field_display_list as $field_name) {
-                $html .= '<th>' . $field_name . '</th>';
+                $html .= '<th>' . $this->esc($field_name) . '</th>';
             }
             $html .= '</tr>';
 
@@ -86,7 +86,7 @@ class BatchProcessingInstance
                 $html .= $this->getRecordHtml($record);
             }
 
-            $html .= '</table>';
+            $html .= '</table></div>';
             $html .= '</div>';
         }
 
@@ -97,7 +97,7 @@ class BatchProcessingInstance
 
         global $module;
 
-        $html = '<h4>' . $module->tt("batch_title") . ': <span class="config"> ' . $this->config_name . '</span></h4>
+        $html = '<h4>' . $module->tt("batch_title") . ': <span class="config"> ' . $this->esc($this->config_name) . '</span></h4>
                  <span id="select_links_forms">
                     <a href="javascript:;" onclick="selectAllInConfig(\'' . $this->label . '\',true)" style="margin-right:10px;text-decoration:underline;">' . $module->tt("select_all") . '</a>|
                     <a href="javascript:;" onclick="selectAllInConfig(\'' . $this->label . '\',false)" style="margin-left:5px;text-decoration:underline;">' . $module->tt("deselect_all") . '</a>
@@ -106,19 +106,24 @@ class BatchProcessingInstance
         return $html;
     }
 
+    private function esc($value) {
+        return htmlspecialchars((string) $value, ENT_QUOTES);
+    }
+
     private function getRecordHtml($record) {
 
         $html = '<tr>';
         foreach ($this->field_display_list as $field_info) {
+            $value = $this->esc($record[$field_info] ?? '');
             if ($this->pk_field == $field_info) {
                 $html .= '<td class="reclist">
                         <div>
-                             <input type="checkbox" name="' . $this->label . '^records[]" value="' . $record[$this->pk_field] . '"/>
-                                <span class="pl-1">' . $record[$this->pk_field] . '</span>
+                             <input type="checkbox" name="batch_records[' . (int) $this->configNum . '][]" value="' . $value . '"/>
+                                <span class="pl-1">' . $value . '</span>
                         </div>
                      </td>';
             } else {
-                $html .= '<td><div><span class="pl-1"> ' . $record[$field_info] . '</span></div></td>';
+                $html .= '<td><div><span class="pl-1"> ' . $value . '</span></div></td>';
             }
         }
 
@@ -177,7 +182,7 @@ class BatchProcessingInstance
                     }
             }
 
-            $module->emDebug("Records that need batch processing rewards: " . json_encode($needs_reward));
+            $module->emDebug("Number of records that need batch processing rewards: " . count($needs_reward));
             return $needs_reward;
 
         } else {
